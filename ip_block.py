@@ -19,6 +19,8 @@ from logger import logger
 
 _IPSET_V4 = "marzban-blocklist4"
 _IPSET_V6 = "marzban-blocklist6"
+_CMD_TIMEOUT = 10
+_IPTABLES_LOCK_WAIT = "5"
 
 _initialized = {"v4": False, "v6": False}
 
@@ -28,7 +30,10 @@ class IpBlockError(Exception):
 
 
 def _run(cmd: list) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=_CMD_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise IpBlockError(f"{' '.join(cmd)} timed out after {_CMD_TIMEOUT}s")
 
 
 def _run_checked(cmd: list) -> None:
@@ -61,9 +66,9 @@ def _ensure_ready(is_v6: bool) -> None:
     if create.returncode != 0 and "already exists" not in create.stderr.lower():
         raise IpBlockError(f"ipset create failed: {create.stderr.strip()}")
 
-    check = _run([iptables_bin, "-C", "INPUT", "-m", "set", "--match-set", set_name, "src", "-j", "DROP"])
+    check = _run([iptables_bin, "-w", _IPTABLES_LOCK_WAIT, "-C", "INPUT", "-m", "set", "--match-set", set_name, "src", "-j", "DROP"])
     if check.returncode != 0:
-        _run_checked([iptables_bin, "-I", "INPUT", "1", "-m", "set", "--match-set", set_name, "src", "-j", "DROP"])
+        _run_checked([iptables_bin, "-w", _IPTABLES_LOCK_WAIT, "-I", "INPUT", "1", "-m", "set", "--match-set", set_name, "src", "-j", "DROP"])
 
     _initialized[key] = True
 

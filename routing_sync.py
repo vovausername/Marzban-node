@@ -6,7 +6,7 @@ import re
 import time
 
 from logger import logger
-from routing_assets import prepare_routing
+from routing_assets import cleanup_unused_assets, prepare_routing
 
 PREFIX = "marzban-squad-"
 _EMPTY_ROUTING = {}
@@ -114,7 +114,8 @@ def sync(core, desired_hash, base_hash, routing=None, *, observed_hash=None):
             raise ValueError("API routing rule is missing")
         new['rules'] = service + new['rules']
         assets_path = getattr(core, 'assets_path', None)
-        payload = json.dumps({'routing': prepare_routing(new, assets_path)})
+        prepared_routing = prepare_routing(new, assets_path)
+        payload = json.dumps({'routing': prepared_routing})
         timeout = 15
         started = time.monotonic()
         try:
@@ -137,6 +138,7 @@ def sync(core, desired_hash, base_hash, routing=None, *, observed_hash=None):
             core._routing_hash_cache = (new, desired_hash, base_hash)
         except AttributeError:
             pass
+        cleanup_unused_assets(assets_path, prepared_routing)
         logger.info("Xray adrules outcome=applied duration_ms=%.1f timeout_s=%d rules=%d",
                     duration_ms, timeout, len(new['rules']))
         return {"applied_hash": desired_hash, "needs_config": False}

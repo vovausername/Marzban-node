@@ -428,6 +428,11 @@ EOL
     volumes:
       - $DATA_MAIN_DIR:/var/lib/marzban
       - $DATA_DIR:/var/lib/marzban-node
+
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
 EOL
 
     # NET_ADMIN/NET_RAW are only needed for ip_block.py's ipset/iptables
