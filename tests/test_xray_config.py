@@ -119,3 +119,213 @@ def test_start_warms_routing_assets_without_mutating_config(monkeypatch, tmp_pat
     assert api_rule["source"][0].startswith("ext:marzban-routing-ip-")
     assert {**api_rule, "source": inline_api_rule["source"]} == inline_api_rule
     assert len(list(tmp_path.glob("marzban-routing-*.dat"))) == 3
+
+
+def test_xray_config_accepts_dict_directly_without_mutating_caller(monkeypatch):
+    import pytest
+
+    def fail_loads(*args, **kwargs):
+        raise AssertionError("json.loads should not be called for dict configs")
+
+    monkeypatch.setattr(xray.json, "loads", fail_loads)
+    raw = {
+        "inbounds": [{"tag": "vless-in", "protocol": "vless", "port": 443}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        "routing": {"rules": [{"type": "field", "outboundTag": "direct"}]},
+    }
+    original_inbounds = list(raw["inbounds"])
+    original_rules = list(raw["routing"]["rules"])
+
+    config = xray.XRayConfig(raw, peer_ip="203.0.113.5")
+
+    assert config["inbounds"][0]["tag"] == "API_INBOUND"
+    assert raw["inbounds"] == original_inbounds
+    assert raw["routing"]["rules"] == original_rules
+
+    monkeypatch.undo()
+    with pytest.raises(json.JSONDecodeError):
+        xray.XRayConfig("not valid json", peer_ip="203.0.113.5")
+
+
+def test_start_redirects_stderr_to_stdout_uses_daemon_thread_and_drains_stderr(monkeypatch):
+    import subprocess
+    import sys
+
+    core = xray.XRayCore.__new__(xray.XRayCore)
+    core.executable_path = sys.executable
+    core.assets_path = "/tmp"
+    core.version = None
+    core.process = None
+    core._config = None
+    core._routing_hash_cache = None
+    core._started_at = None
+    core._log_thread = None
+    core.restarting = False
+    core._logs_buffer = xray.deque(maxlen=100)
+    core._temp_log_buffers = {}
+    core._temp_log_buffers_snapshot = ()
+    core._log_buffers_lock = xray.threading.Lock()
+    core._on_start_funcs = []
+    core._on_stop_funcs = []
+    core._env = {}
+
+    captured_kwargs = {}
+    real_popen = subprocess.Popen
+
+    def fake_popen(cmd, **kwargs):
+        captured_kwargs.update(kwargs)
+        return real_popen(
+            [sys.executable, "-c",
+             "import sys; sys.stdin.read(); print('from-stdout', flush=True); print('from-stderr', file=sys.stderr, flush=True)"],
+            stdin=kwargs["stdin"],
+            stdout=kwargs["stdout"],
+            stderr=kwargs["stderr"],
+            universal_newlines=kwargs["universal_newlines"],
+        )
+
+    monkeypatch.setattr(xray.subprocess, "Popen", fake_popen)
+    config = xray.XRayConfig({"inbounds": [], "outbounds": []}, peer_ip="127.0.0.1")
+
+    with core.get_logs() as live_buf:
+        assert isinstance(core._temp_log_buffers_snapshot, tuple)
+        assert len(core._temp_log_buffers_snapshot) == 1
+        core.start(config)
+        assert captured_kwargs["stderr"] == subprocess.STDOUT
+        assert core._log_thread.daemon is True
+        core._log_thread.join(timeout=5.0)
+        assert not core._log_thread.is_alive()
+        assert core.process.stdout.closed
+        assert "from-stdout" in list(live_buf)
+        assert "from-stderr" in list(live_buf)
+
+    assert core._temp_log_buffers_snapshot == ()
+
+
+def test_stop_closes_process_stdout():
+    import subprocess
+    import sys
+
+    core = xray.XRayCore.__new__(xray.XRayCore)
+    core.process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        universal_newlines=True,
+    )
+    core._started_at = xray.time.monotonic()
+    core._on_stop_funcs = []
+    stdout = core.process.stdout
+
+    core.stop()
+
+    assert stdout.closed
+    assert core.process is None
+    assert core._started_at is None
+
+
+def test_wait_until_ready_detects_early_exit_and_honors_started_at():
+    import subprocess
+    import sys
+    import time
+
+    core = xray.XRayCore.__new__(xray.XRayCore)
+    core.process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.05)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    core._started_at = time.monotonic()
+
+    t0 = time.monotonic()
+    assert xray.wait_until_ready(core, timeout=2.0, poll_interval=0.1) is False
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5  # woke immediately on process exit instead of waiting full timeout
+
+    # Long-running process where _started_at was already 0.25s ago shouldn't double-sleep.
+    core.process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        core._started_at = time.monotonic() - 0.25
+        t1 = time.monotonic()
+        assert xray.wait_until_ready(core, timeout=0.35, poll_interval=0.05) is True
+        elapsed2 = time.monotonic() - t1
+        assert 0.05 <= elapsed2 < 0.25
+    finally:
+        core.process.terminate()
+        core.process.wait(timeout=5)
+
+
+def test_wait_until_ready_and_stop_drain_log_thread(monkeypatch):
+    import subprocess
+    import sys
+
+    def make_core():
+        core = xray.XRayCore.__new__(xray.XRayCore)
+        core.executable_path = sys.executable
+        core.assets_path = "/tmp"
+        core.version = None
+        core.process = None
+        core._config = None
+        core._routing_hash_cache = None
+        core._started_at = None
+        core._log_thread = None
+        core.restarting = False
+        core._logs_buffer = xray.deque(maxlen=100)
+        core._temp_log_buffers = {}
+        core._temp_log_buffers_snapshot = ()
+        core._log_buffers_lock = xray.threading.Lock()
+        core._on_start_funcs = []
+        core._on_stop_funcs = []
+        core._env = {}
+        return core
+
+    real_popen = subprocess.Popen
+
+    # 1. Early crash: wait_until_ready returns False only after log thread drained final line.
+    core1 = make_core()
+
+    def popen_crash(cmd, **kwargs):
+        return real_popen(
+            [sys.executable, "-c",
+             "import sys; sys.stdin.read(); print('fatal-crash-reason', file=sys.stderr, flush=True); sys.exit(1)"],
+            stdin=kwargs["stdin"],
+            stdout=kwargs["stdout"],
+            stderr=kwargs["stderr"],
+            universal_newlines=kwargs["universal_newlines"],
+        )
+
+    monkeypatch.setattr(xray.subprocess, "Popen", popen_crash)
+    core1.start(xray.XRayConfig({"inbounds": [], "outbounds": []}, peer_ip="127.0.0.1"))
+    assert xray.wait_until_ready(core1, timeout=2.0, poll_interval=0.1) is False
+    assert not core1._log_thread.is_alive()
+    with core1.get_logs() as logs:
+        assert "fatal-crash-reason" in list(logs)
+
+    # 2. Graceful stop: stop() drains log thread before closing stdout.
+    core2 = make_core()
+
+    def popen_sigterm(cmd, **kwargs):
+        return real_popen(
+            [sys.executable, "-c",
+             "import signal, sys, time; sys.stdin.read(); "
+             "signal.signal(signal.SIGTERM, lambda *_: (print('shutdown-line', flush=True), sys.exit(0))); "
+             "print('ready', flush=True); time.sleep(10)"],
+            stdin=kwargs["stdin"],
+            stdout=kwargs["stdout"],
+            stderr=kwargs["stderr"],
+            universal_newlines=kwargs["universal_newlines"],
+        )
+
+    monkeypatch.setattr(xray.subprocess, "Popen", popen_sigterm)
+    core2.start(xray.XRayConfig({"inbounds": [], "outbounds": []}, peer_ip="127.0.0.1"))
+    # Wait until child has installed SIGTERM handler and printed 'ready'
+    deadline = xray.time.monotonic() + 2.0
+    while "ready" not in list(core2._logs_buffer) and xray.time.monotonic() < deadline:
+        xray.time.sleep(0.01)
+    core2.stop()
+    assert not core2._log_thread.is_alive()
+    with core2.get_logs() as logs:
+        assert "shutdown-line" in list(logs)

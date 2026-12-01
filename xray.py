@@ -6,6 +6,7 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager
+from typing import Union
 
 from config import (DEBUG, SSL_CERT_FILE, SSL_KEY_FILE, XRAY_API_HOST,
                     XRAY_API_PORT, XRAY_HOT_RELOAD_ENABLED,
@@ -25,6 +26,20 @@ def get_xray_version(executable_path: str):
         return m.groups()[0]
 
 
+_POPEN_TYPE = subprocess.Popen
+
+
+def _drain_log_thread(core, timeout: float = 1.0) -> None:
+    """Wait briefly for the log-capture thread to drain remaining pipe output
+    after the child process has exited (so callers reading get_logs() right
+    after a crash or stop don't miss the final lines)."""
+    log_thread = getattr(core, "_log_thread", None)
+    if (isinstance(log_thread, threading.Thread)
+            and log_thread is not threading.current_thread()
+            and log_thread.is_alive()):
+        log_thread.join(timeout=timeout)
+
+
 def wait_until_ready(core, timeout: float = None, poll_interval: float = None) -> bool:
     """Confirm a just-started/restarted core actually stayed up for the
     whole confirmation window — not merely that it came up at some point.
@@ -34,10 +49,10 @@ def wait_until_ready(core, timeout: float = None, poll_interval: float = None) -
     that starts, then dies moments later — replacing per-caller stdout
     log-scanning, which only ever gated on core.started anyway.
 
-    Polls core.started for the full `timeout` seconds and returns False
-    the instant the process dies — but never returns True before the
-    window elapses. Returning early on any positive signal (e.g. the
-    first successful response from Xray's own API) would let a
+    Watches core.started / process exit for the full `timeout` seconds and
+    returns False the instant the process dies — but never returns True
+    before the window elapses. Returning early on any positive signal (e.g.
+    the first successful response from Xray's own API) would let a
     binary/config that comes up, serves briefly, then crashes a moment
     later slip through as "ready": xray_updater.py's rollback safety net
     specifically depends on this window to catch exactly that case, and
@@ -49,14 +64,34 @@ def wait_until_ready(core, timeout: float = None, poll_interval: float = None) -
     if poll_interval is None:
         poll_interval = XRAY_START_POLL_INTERVAL
 
-    time.sleep(poll_interval)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if not core.started:
-            return False
-        time.sleep(poll_interval)
+    if not core.started:
+        _drain_log_thread(core)
+        return False
 
-    return core.started
+    started_at = getattr(core, "_started_at", None)
+    deadline = (started_at if started_at is not None else time.monotonic()) + timeout
+
+    while True:
+        if not core.started:
+            _drain_log_thread(core)
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        process = getattr(core, "process", None)
+        if isinstance(process, _POPEN_TYPE):
+            try:
+                process.wait(timeout=remaining)
+                _drain_log_thread(core)
+                return False
+            except subprocess.TimeoutExpired:
+                continue
+        time.sleep(min(poll_interval, remaining))
+
+    ready = core.started
+    if not ready:
+        _drain_log_thread(core)
+    return ready
 
 
 class XRayConfig(dict):
@@ -65,8 +100,19 @@ class XRayConfig(dict):
     config must contain an inbound with the API_INBOUND tag name which handles API requests
     """
 
-    def __init__(self, config: str, peer_ip: str):
-        config = json.loads(config)
+    def __init__(self, config: Union[str, dict], peer_ip: str):
+        if isinstance(config, dict):
+            config = dict(config)
+            if isinstance(config.get("inbounds"), list):
+                config["inbounds"] = list(config["inbounds"])
+            if isinstance(config.get("routing"), dict):
+                config["routing"] = dict(config["routing"])
+                if isinstance(config["routing"].get("rules"), list):
+                    config["routing"]["rules"] = list(config["routing"]["rules"])
+            if isinstance(config.get("log"), dict):
+                config["log"] = dict(config["log"])
+        else:
+            config = json.loads(config)
 
         self.api_host = XRAY_API_HOST
         self.api_port = XRAY_API_PORT
@@ -170,11 +216,16 @@ class XRayCore:
 
         self.version = self.get_version()
         self.process = None
+        self._config = None
+        self._routing_hash_cache = None
+        self._started_at = None
         self._log_thread = None
         self.restarting = False
 
         self._logs_buffer = deque(maxlen=100)
         self._temp_log_buffers = {}
+        self._temp_log_buffers_snapshot = ()
+        self._log_buffers_lock = threading.Lock()
         self._on_start_funcs = []
         self._on_stop_funcs = []
         self._env = {
@@ -183,36 +234,71 @@ class XRayCore:
 
         atexit.register(lambda: self.stop() if self.started else None)
 
+    @property
+    def config(self):
+        return getattr(self, "_config", None)
+
+    @config.setter
+    def config(self, value):
+        self._config = value
+        self._routing_hash_cache = None
+
     def get_version(self):
         return get_xray_version(self.executable_path)
 
     def __capture_process_logs(self):
-        def capture_and_debug_log():
-            while self.process:
-                output = self.process.stdout.readline()
-                if output:
-                    output = output.strip()
-                    self._logs_buffer.append(output)
-                    for buf in list(self._temp_log_buffers.values()):
-                        buf.append(output)
-                    logger.debug(output)
+        process = self.process
+        stdout = process.stdout if process is not None else None
 
-                elif not self.process or self.process.poll() is not None:
-                    break
+        def capture_and_debug_log():
+            try:
+                while stdout is not None and self.process is process:
+                    try:
+                        output = stdout.readline()
+                    except (OSError, ValueError):
+                        break
+                    if output:
+                        output = output.strip()
+                        self._logs_buffer.append(output)
+                        for buf in self._temp_log_buffers_snapshot:
+                            buf.append(output)
+                        logger.debug(output)
+
+                    elif not self.process or process.poll() is not None:
+                        break
+            finally:
+                if stdout is not None:
+                    try:
+                        stdout.close()
+                    except (OSError, ValueError):
+                        pass
 
         def capture_only():
-            while self.process:
-                output = self.process.stdout.readline()
-                if output:
-                    output = output.strip()
-                    self._logs_buffer.append(output)
-                    for buf in list(self._temp_log_buffers.values()):
-                        buf.append(output)
+            try:
+                while stdout is not None and self.process is process:
+                    try:
+                        output = stdout.readline()
+                    except (OSError, ValueError):
+                        break
+                    if output:
+                        output = output.strip()
+                        self._logs_buffer.append(output)
+                        for buf in self._temp_log_buffers_snapshot:
+                            buf.append(output)
 
-                elif not self.process or self.process.poll() is not None:
-                    break
+                    elif not self.process or process.poll() is not None:
+                        break
+            finally:
+                if stdout is not None:
+                    try:
+                        stdout.close()
+                    except (OSError, ValueError):
+                        pass
 
-        thread = threading.Thread(target=capture_and_debug_log if DEBUG else capture_only)
+        thread = threading.Thread(
+            target=capture_and_debug_log if DEBUG else capture_only,
+            daemon=True,
+        )
         thread.start()
         return thread
 
@@ -220,13 +306,17 @@ class XRayCore:
     def get_logs(self):
         buf = deque(self._logs_buffer, maxlen=100)
         buf_id = id(buf)
-        try:
+        with self._log_buffers_lock:
             self._temp_log_buffers[buf_id] = buf
+            self._temp_log_buffers_snapshot = tuple(self._temp_log_buffers.values())
+        try:
             yield buf
         except (EOFError, TimeoutError):
             pass
         finally:
-            del self._temp_log_buffers[buf_id]
+            with self._log_buffers_lock:
+                self._temp_log_buffers.pop(buf_id, None)
+                self._temp_log_buffers_snapshot = tuple(self._temp_log_buffers.values())
             del buf
 
     @property
@@ -261,13 +351,14 @@ class XRayCore:
             cmd,
             env=self._env,
             stdin=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             stdout=subprocess.PIPE,
             universal_newlines=True
         )
         self.process.stdin.write(payload)
         self.process.stdin.flush()
         self.process.stdin.close()
+        self._started_at = time.monotonic()
 
         self._log_thread = self.__capture_process_logs()
 
@@ -286,7 +377,14 @@ class XRayCore:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+        _drain_log_thread(self)
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except (OSError, ValueError):
+                pass
         self.process = None
+        self._started_at = None
         logger.warning("Xray core stopped")
 
         # execute on stop functions
@@ -354,6 +452,7 @@ class XRayCore:
             with self.get_logs() as logs:
                 last_log = logs[-1] if logs else ''
             self.process = None
+            self._started_at = None
 
             if attempt == len(delays) or "address already in use" not in last_log.lower():
                 return  # give up, or not our failure mode — caller reports it as before

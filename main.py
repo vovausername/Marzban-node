@@ -67,7 +67,8 @@ if __name__ == "__main__":
             ssl_keyfile=SSL_KEY_FILE,
             ssl_certfile=SSL_CERT_FILE,
             ssl_ca_certs=SSL_CLIENT_CERT_FILE,
-            ssl_cert_reqs=2
+            ssl_cert_reqs=2,
+            timeout_keep_alive=75
         )
 
     else:
