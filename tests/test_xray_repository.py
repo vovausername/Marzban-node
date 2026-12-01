@@ -105,3 +105,50 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(xray_source.read_source(str(live)), {
                 'repository': prepared.repository, 'tag': prepared.tag})
             prepared.cleanup.assert_called_once()
+
+    def test_apply_uses_hardlink_backup_and_falls_back_to_copy2(self):
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            live = Path(directory) / 'xray'
+            bak = Path(directory) / 'xray.bak'
+            staged = Path(directory) / 'new'
+            live.write_bytes(b'old-binary')
+            bak.write_bytes(b'stale-backup')
+            staged.write_bytes(b'new-binary')
+            old_inode = live.stat().st_ino
+
+            self.ns['XRAY_EXECUTABLE_PATH'] = str(live)
+            self.ns['XRAY_EXECUTABLE_SEEDED_MARKER'] = str(live) + '.seeded'
+            prepared = SimpleNamespace(version='v26.11.9', binary_path=str(staged),
+                                       repository=None, tag=None, cleanup=Mock())
+            core = Mock(version='26.1.1', started=True, config={'inbounds': []})
+            core.get_version.return_value = '26.11.9'
+
+            seen_bak_inode = {}
+
+            def capture_bak_inode():
+                seen_bak_inode['ino'] = bak.stat().st_ino
+
+            core.stop.side_effect = capture_bak_inode
+            self.ns['wait_until_ready'] = lambda _c: True
+            self.ns['apply'](prepared, core)
+            self.assertEqual(seen_bak_inode['ino'], old_inode)
+            self.assertEqual(live.read_bytes(), b'new-binary')
+            self.assertFalse(bak.exists())
+
+            # Fallback to shutil.copy2 when os.link raises OSError
+            staged2 = Path(directory) / 'new2'
+            staged2.write_bytes(b'newer-binary')
+            prepared2 = SimpleNamespace(version='v26.12.0', binary_path=str(staged2),
+                                        repository=None, tag=None, cleanup=Mock())
+            core2 = Mock(version='26.11.9', started=False)
+            core2.get_version.return_value = '26.12.0'
+            with patch.object(self.ns['os'], 'link', side_effect=OSError('EXDEV')):
+                self.ns['apply'](prepared2, core2)
+            self.assertEqual(live.read_bytes(), b'newer-binary')
+            self.assertFalse(bak.exists())
+

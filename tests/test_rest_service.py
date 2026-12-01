@@ -85,7 +85,7 @@ def test_base_reports_connected_started_and_version(client, svc):
     assert data == {
         "connected": False, "started": False, "core_version": "test-version",
         # No real Xray binary in tests, so "sync-users" is not advertised.
-        "features": ["keep-core", "ping-status", "gzip", "xray-repository"],
+        "features": ["keep-core", "ping-status", "gzip", "xray-repository", "json-config"],
     }
 
 
@@ -480,3 +480,190 @@ def test_sync_users_passes_allow_pending_through(client, svc, monkeypatch):
 
     assert seen == [False, True]
     assert data["pending_users"] == {"hy": ["2.b"]}
+
+
+def test_start_and_restart_accept_dict_config(client, svc, monkeypatch):
+    sid = _connect(client)
+    monkeypatch.setattr(rest_service, "wait_until_ready", lambda core: True)
+    raw = {"inbounds": [{"tag": "vless-in", "protocol": "vless", "port": 443}], "outbounds": []}
+
+    res_start = client.post("/start", json={"session_id": sid, "config": raw})
+    assert res_start.status_code == 200
+    assert svc.core.started is True
+    assert svc.core.config["inbounds"][0]["tag"] == "API_INBOUND"
+    assert "json-config" in res_start.json()["features"]
+
+    monkeypatch.setattr(xray_hot_reload, "hot_reload", lambda core, cfg, allow_pending=False: None)
+    res_restart = client.post("/restart", json={"session_id": sid, "config": raw})
+    assert res_restart.status_code == 200
+    assert svc.core.config["inbounds"][0]["tag"] == "API_INBOUND"
+
+
+def test_lightweight_routes_are_async_and_features_is_cached(svc, monkeypatch):
+    import inspect
+
+    assert inspect.iscoroutinefunction(svc.base)
+    assert inspect.iscoroutinefunction(svc.ping)
+    assert inspect.iscoroutinefunction(svc.healthcheck)
+
+    calls = []
+
+    def fake_probe(version):
+        calls.append(version)
+        return version == "26.9.9"
+
+    monkeypatch.setattr(xray_hot_reload, "_cli_supports_user_ops", fake_probe)
+    monkeypatch.setattr(rest_service, "XRAY_HOT_RELOAD_ENABLED", True)
+    svc.core.version = "26.9.9"
+
+    f1 = svc.features
+    f2 = svc.features
+    assert "sync-users" in f1 and "sync-routing" in f1 and "json-config" in f1
+    assert f1 == f2
+    assert calls == ["26.9.9"]  # second access served from cache
+
+    # Changing version invalidates cache
+    svc.core.version = "25.1.0"
+    f3 = svc.features
+    assert "sync-users" not in f3 and "sync-routing" not in f3
+    assert calls == ["26.9.9", "25.1.0"]
+
+    # Disabling hot reload invalidates cache
+    monkeypatch.setattr(rest_service, "XRAY_HOT_RELOAD_ENABLED", False)
+    assert "sync-users" not in svc.features
+
+
+def test_sync_routing_read_only_poll_does_not_block_on_core_lock_and_cache_invalidates(client, svc, monkeypatch):
+    import threading
+
+    sid = _connect(client)
+    monkeypatch.setattr(rest_service, "XRAY_HOT_RELOAD_ENABLED", True)
+    svc.core.version = "26.9.9"
+    svc.core.started = True
+    svc.core.config = {
+        "routing": {"rules": [{"outboundTag": "API"}]},
+        "outbounds": [{"tag": "direct"}],
+    }
+    base_hash = routing_sync.digest({"rules": []})
+    desired = {"rules": [{"ruleTag": "marzban-squad-1", "outboundTag": "direct"}]}
+    desired_hash = routing_sync.digest(desired)
+
+    # Hold core_lock on another thread (simulating a long-running sync_users)
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def hold_lock():
+        with xray_hot_reload.core_lock:
+            acquired.set()
+            release.wait(timeout=5.0)
+
+    t = threading.Thread(target=hold_lock, daemon=True)
+    t.start()
+    assert acquired.wait(timeout=2.0)
+    try:
+        # Invalid session must be rejected immediately without blocking on core_lock
+        bad = client.post("/sync-routing", json={
+            "session_id": str(uuid4()), "desired_hash": base_hash, "base_hash": base_hash,
+        })
+        assert bad.status_code == 403
+
+        # Read-only poll (routing=None) must complete without waiting for core_lock
+        res1 = client.post("/sync-routing", json={
+            "session_id": sid, "desired_hash": base_hash, "base_hash": base_hash,
+        })
+        assert res1.status_code == 200
+        assert res1.json()["needs_config"] is False
+        assert res1.json()["applied_hash"] == base_hash
+
+        # Second poll uses cached hashes without calling routing_sync.digest
+        with monkeypatch.context() as m:
+            m.setattr(routing_sync, "digest", lambda v: (_ for _ in ()).throw(AssertionError("cache miss")))
+            res2 = client.post("/sync-routing", json={
+                "session_id": sid, "desired_hash": base_hash, "base_hash": base_hash,
+            })
+            assert res2.status_code == 200
+            assert res2.json()["needs_config"] is False
+    finally:
+        release.set()
+        t.join(timeout=2.0)
+
+    monkeypatch.setattr(xray_hot_reload, "_run_xray_api", lambda *a, **kw: "")
+
+    # Apply new routing -> cache updates to new desired_hash
+    applied = client.post("/sync-routing", json={
+        "session_id": sid, "desired_hash": desired_hash, "base_hash": base_hash, "routing": desired,
+    })
+    assert applied.status_code == 200
+    assert applied.json()["applied_hash"] == desired_hash
+
+    check_after_apply = client.post("/sync-routing", json={
+        "session_id": sid, "desired_hash": desired_hash, "base_hash": base_hash,
+    })
+    assert check_after_apply.status_code == 200
+    assert check_after_apply.json()["needs_config"] is False
+
+    # Replacing core.config with a new routing dict invalidates cache
+    svc.core.config = {
+        "routing": {"rules": [{"outboundTag": "API"}]},
+        "outbounds": [{"tag": "direct"}],
+    }
+    check_after_replace = client.post("/sync-routing", json={
+        "session_id": sid, "desired_hash": desired_hash, "base_hash": base_hash,
+    })
+    assert check_after_replace.status_code == 200
+    assert check_after_replace.json()["needs_config"] is True
+
+
+def test_gzip_middleware_offloads_large_body_and_releases_buffer(monkeypatch):
+    import asyncio
+    import gzip
+    import os
+
+    raw_payload = os.urandom(96 * 1024)  # incompressible -> compressed > 64 KB
+    compressed = gzip.compress(raw_payload)
+    assert len(compressed) > rest_service._GZIP_THREAD_THRESHOLD
+
+    offloaded = []
+    real_run_sync = rest_service.anyio.to_thread.run_sync
+
+    async def spy_run_sync(fn, *args, **kwargs):
+        offloaded.append(fn)
+        return await real_run_sync(fn, *args, **kwargs)
+
+    monkeypatch.setattr(rest_service.anyio.to_thread, "run_sync", spy_run_sync)
+
+    captured = {}
+
+    async def downstream_app(scope, receive, send):
+        msg1 = await receive()
+        captured["first"] = msg1["body"]
+        # Inspect closure cell for `body`: it should already be cleared to b""
+        closure_vals = [cell.cell_contents for cell in (receive.__closure__ or ())]
+        captured["retained_large_body"] = any(v == raw_payload for v in closure_vals)
+        msg2 = await receive()
+        captured["second"] = msg2
+
+    middleware = rest_service.GzipRequestMiddleware(downstream_app)
+    messages = iter([
+        {"type": "http.request", "body": compressed[:40000], "more_body": True},
+        {"type": "http.request", "body": compressed[40000:], "more_body": False},
+        {"type": "http.disconnect"},
+    ])
+
+    async def receive():
+        return next(messages)
+
+    async def send(msg):
+        pass
+
+    scope = {
+        "type": "http",
+        "headers": [(b"content-encoding", b"gzip")],
+    }
+    asyncio.run(middleware(scope, receive, send))
+
+    assert offloaded == [rest_service._decompress_gzip]
+    assert captured["first"] == raw_payload
+    assert captured["retained_large_body"] is False
+    assert captured["second"] == {"type": "http.disconnect"}
+

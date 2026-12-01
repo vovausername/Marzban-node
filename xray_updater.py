@@ -279,7 +279,12 @@ def apply(prepared: PreparedUpdate, core) -> dict:
         # core is never even stopped, rather than swapping in an unverified
         # binary with no way back if it turns out to be broken.
         try:
-            shutil.copy2(XRAY_EXECUTABLE_PATH, backup_path)
+            if os.path.lexists(backup_path):
+                os.unlink(backup_path)
+            try:
+                os.link(XRAY_EXECUTABLE_PATH, backup_path)
+            except OSError:
+                shutil.copy2(XRAY_EXECUTABLE_PATH, backup_path)
         except OSError as exc:
             raise XrayUpdateError(f"Refusing to update: could not back up current binary: {exc}")
 

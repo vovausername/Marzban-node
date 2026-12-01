@@ -9,6 +9,7 @@ from logger import logger
 from routing_assets import prepare_routing
 
 PREFIX = "marzban-squad-"
+_EMPTY_ROUTING = {}
 
 
 class BaseRoutingMismatch(ValueError):
@@ -34,6 +35,42 @@ def normalize(routing, strip_managed=False):
     return value
 
 
+def _get_routing_hashes(core, current, *, use_cache=True):
+    if use_cache:
+        cached = getattr(core, "_routing_hash_cache", None)
+        if cached is not None and cached[0] is current:
+            return cached[1], cached[2]
+    current_hash = digest(normalize(current))
+    current_base_hash = digest(normalize(current, True))
+    try:
+        core._routing_hash_cache = (current, current_hash, current_base_hash)
+    except AttributeError:
+        pass
+    return current_hash, current_base_hash
+
+
+def check(core, desired_hash, base_hash, *, observed_hash=None):
+    """Read-only routing hash poll that serves from cached immutable hashes
+    without acquiring core_lock (so polls never block behind sync_users)."""
+    version = getattr(core, "version", None)
+    if not supported(version):
+        raise ValueError("Atomic routing requires Xray >= 26.9.9")
+    config = getattr(core, "config", None)
+    if not core.started or not config:
+        raise ValueError("Xray is not running")
+    current = config.get("routing")
+    if current is None:
+        current = _EMPTY_ROUTING
+    current_hash, current_base_hash = _get_routing_hashes(core, current, use_cache=True)
+    if observed_hash is not None and current_hash != observed_hash:
+        raise ValueError("Routing changed since the sync check; retry synchronization")
+    if current_base_hash != base_hash and observed_hash is None:
+        raise BaseRoutingMismatch(current_base_hash, current_hash)
+    if current_hash == desired_hash:
+        return {"applied_hash": desired_hash, "needs_config": False}
+    return {"needs_config": True}
+
+
 def sync(core, desired_hash, base_hash, routing=None, *, observed_hash=None):
     import xray_hot_reload as hot
     with hot.core_lock:
@@ -41,11 +78,14 @@ def sync(core, desired_hash, base_hash, routing=None, *, observed_hash=None):
             raise ValueError("Atomic routing requires Xray >= 26.9.9")
         if not core.started or not core.config:
             raise ValueError("Xray is not running")
-        current = core.config.get("routing", {})
-        current_hash = digest(normalize(current))
+        current = core.config.get("routing")
+        if current is None:
+            current = _EMPTY_ROUTING
+        current_hash, current_base_hash = _get_routing_hashes(
+            core, current, use_cache=(routing is None)
+        )
         if observed_hash is not None and current_hash != observed_hash:
             raise ValueError("Routing changed since the sync check; retry synchronization")
-        current_base_hash = digest(normalize(current, True))
         if current_base_hash != base_hash and observed_hash is None:
             raise BaseRoutingMismatch(current_base_hash, current_hash)
         if routing is None and current_hash == desired_hash:
@@ -89,6 +129,10 @@ def sync(core, desired_hash, base_hash, routing=None, *, observed_hash=None):
         # Commit tracked state ONLY after Xray accepts it, under the same lock
         # used by start/restart/update-xray and user reconciliation.
         core.config['routing'] = new
+        try:
+            core._routing_hash_cache = (new, desired_hash, base_hash)
+        except AttributeError:
+            pass
         logger.info("Xray adrules outcome=applied duration_ms=%.1f timeout_s=%d rules=%d",
                     duration_ms, timeout, len(new['rules']))
         return {"applied_hash": desired_hash, "needs_config": False}

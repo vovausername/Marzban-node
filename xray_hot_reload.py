@@ -17,6 +17,8 @@ since Xray v25.7.26)
 against the loopback plaintext API inbound that xray.py injects — the CLI
 only speaks plaintext gRPC, so it can't use the panel's TLS API inbound.
 """
+from concurrent.futures import ThreadPoolExecutor
+import functools
 import json
 import os
 import re
@@ -462,10 +464,14 @@ def _same_level(live_level, client: dict) -> bool:
         return False
 
 
+_CIPHER_CLEAN_RE = re.compile(r"[^A-Z0-9]")
+
+
+@functools.lru_cache(maxsize=64)
 def _cipher_name(value) -> str:
     """Shadowsocks cipher spelled the same whether it comes from a config
     ("chacha20-ietf-poly1305") or from Xray's listing ("CHACHA20_POLY1305")."""
-    return re.sub(r"[^A-Z0-9]", "", str(value).upper()).replace("IETF", "")
+    return _CIPHER_CLEAN_RE.sub("", str(value).upper()).replace("IETF", "")
 
 
 _CREDENTIAL_NAMES = {
@@ -533,18 +539,22 @@ def _set_tracked_clients(core, tag: str, clients: list) -> None:
             return
 
 
+_UNSET = object()
+
+
 def reconcile_users(core, desired_by_tag: dict, inbound_defs: dict = None,
-                    allow_pending: bool = False) -> dict:
+                    allow_pending: bool = False, update_tracked: bool = True) -> dict:
     entries = sum(len(c) for c in desired_by_tag.values() if isinstance(c, list))
     _deadline_state.deadline = time.monotonic() + _sync_deadline_budget(entries)
     try:
-        return _reconcile_users(core, desired_by_tag, inbound_defs, allow_pending)
+        return _reconcile_users(core, desired_by_tag, inbound_defs, allow_pending,
+                                update_tracked=update_tracked)
     finally:
         _deadline_state.deadline = None
 
 
 def _reconcile_users(core, desired_by_tag: dict, inbound_defs: dict = None,
-                     allow_pending: bool = False) -> dict:
+                     allow_pending: bool = False, update_tracked: bool = True) -> dict:
     """Make the live process hold exactly `desired_by_tag[tag]` on each
     listed inbound, without restarting it.
 
@@ -593,6 +603,7 @@ def _reconcile_users(core, desired_by_tag: dict, inbound_defs: dict = None,
     skipped_tags = []
     pending_users = {}
     unchanged = 0
+    candidates = []
     for tag, clients in desired_by_tag.items():
         inbound = running.get(tag)
         if inbound is None or tag in _PROTECTED_INBOUND_TAGS:
@@ -603,8 +614,6 @@ def _reconcile_users(core, desired_by_tag: dict, inbound_defs: dict = None,
 
         settings = inbound.get("settings")
         tracked_list = settings.get("clients") if isinstance(settings, dict) else None
-        tracked = _lowercase_map(tracked_list) if isinstance(tracked_list, list) else None
-        untouched = (tracked_list or []) == clients
 
         # An inbound this can't reconcile — a client without an email, a
         # repeated email, or a protocol that has no users in Xray — is
@@ -616,16 +625,51 @@ def _reconcile_users(core, desired_by_tag: dict, inbound_defs: dict = None,
         # this exists to repair.
         desired = _lowercase_map(clients)
         if desired is None:
-            if untouched:
+            if (tracked_list or []) == clients:
                 continue
             raise HotReloadError(f"inbound {tag!r} has a client without an email or a repeated email")
-        try:
-            live = _list_live_users(tag, max(len(clients), len(tracked_list or [])))
-        except NotUserManageable:
-            if untouched:
-                continue
-            raise
 
+        expected_users = max(len(clients), len(tracked_list or []))
+        candidates.append((tag, inbound, clients, tracked_list, desired, expected_users))
+
+    live_results = []
+    if len(candidates) == 1:
+        tag, _inbound, _clients, _tracked_list, _desired, expected_users = candidates[0]
+        try:
+            live_results.append((_list_live_users(tag, expected_users), None))
+        except Exception as exc:
+            live_results.append((None, exc))
+    elif len(candidates) > 1:
+        parent_deadline = getattr(_deadline_state, "deadline", None)
+
+        def _query_live(tag, expected_users):
+            prev_deadline = getattr(_deadline_state, "deadline", None)
+            _deadline_state.deadline = parent_deadline
+            try:
+                return _list_live_users(tag, expected_users)
+            finally:
+                _deadline_state.deadline = prev_deadline
+
+        with ThreadPoolExecutor(max_workers=min(4, max(1, len(candidates)))) as pool:
+            futures = [
+                pool.submit(_query_live, tag, expected_users)
+                for tag, _inbound, _clients, _tracked_list, _desired, expected_users in candidates
+            ]
+            for fut in futures:
+                try:
+                    live_results.append((fut.result(), None))
+                except Exception as exc:
+                    live_results.append((None, exc))
+
+    for (tag, inbound, clients, tracked_list, desired, _expected_users), (live, exc) in zip(
+            candidates, live_results):
+        if exc is not None:
+            if isinstance(exc, NotUserManageable):
+                if (tracked_list or []) == clients:
+                    continue
+            raise exc
+
+        tracked = _UNSET
         to_drop = []
         to_replace = []
         for email, entries in live.items():
@@ -639,6 +683,8 @@ def _reconcile_users(core, desired_by_tag: dict, inbound_defs: dict = None,
             # tracked config already has exactly this entry".
             matches = _live_account_matches(entries[0][1], wanted) if len(entries) == 1 else False
             if matches is None:
+                if tracked is _UNSET:
+                    tracked = _lowercase_map(tracked_list) if isinstance(tracked_list, list) else None
                 matches = tracked is not None and tracked.get(email) == wanted
             # The level lives on the user, not in the account: same
             # credentials under another policy level is still a change.
@@ -668,18 +714,25 @@ def _reconcile_users(core, desired_by_tag: dict, inbound_defs: dict = None,
             to_replace, to_add = [], []
         plans.append((tag, clients, to_drop, to_replace, to_add))
 
-    def _rmu(tag, emails):
-        for start in range(0, len(emails), _RMU_CHUNK):
-            chunk = emails[start:start + _RMU_CHUNK]
-            output = _run_xray_api(["rmu", f"-tag={tag}", *chunk], timeout=_bulk_timeout(len(chunk)))
-            _expect_removed(output, chunk, tag)
-        gone = {email.lower() for email in emails}
+    def _prune_tracked_clients(tag, gone):
+        if not gone:
+            return
         tracked_list = (running[tag].get("settings") or {}).get("clients")
-        if gone and isinstance(tracked_list, list):
+        if isinstance(tracked_list, list):
             _set_tracked_clients(core, tag, [
                 client for client in tracked_list
                 if not (isinstance(client, dict) and str(client.get("email", "")).lower() in gone)
             ])
+
+    def _rmu(tag, emails, removed_set=None):
+        for start in range(0, len(emails), _RMU_CHUNK):
+            chunk = emails[start:start + _RMU_CHUNK]
+            output = _run_xray_api(["rmu", f"-tag={tag}", *chunk], timeout=_bulk_timeout(len(chunk)))
+            _expect_removed(output, chunk, tag)
+            if removed_set is not None:
+                removed_set.update(email.lower() for email in chunk)
+        if removed_set is None:
+            _prune_tracked_clients(tag, {email.lower() for email in emails})
 
     # `adu` over stdin. Each payload inbound must be a complete valid
     # inbound (the CLI Build()s it before extracting users), so ship the
@@ -699,19 +752,23 @@ def _reconcile_users(core, desired_by_tag: dict, inbound_defs: dict = None,
 
     removed = added = 0
     for tag, _clients, to_drop, to_replace, _to_add in plans:
-        if to_drop:
-            _rmu(tag, to_drop)
-            removed += len(to_drop)
-        # Replacements go in small remove-then-add steps: between the two
-        # calls those users can't open new connections (established ones
-        # are unaffected), so the fewer users per step the shorter that is.
-        for start in range(0, len(to_replace), _REPLACE_CHUNK):
-            chunk = to_replace[start:start + _REPLACE_CHUNK]
-            emails = [email for occurrences, _client in chunk for email in occurrences]
-            _rmu(tag, emails)
-            removed += len(emails)
-            _adu([_payload_inbound(tag, [client for _occurrences, client in chunk])])
-            added += len(chunk)
+        gone = set()
+        try:
+            if to_drop:
+                _rmu(tag, to_drop, gone)
+                removed += len(to_drop)
+            # Replacements go in small remove-then-add steps: between the two
+            # calls those users can't open new connections (established ones
+            # are unaffected), so the fewer users per step the shorter that is.
+            for start in range(0, len(to_replace), _REPLACE_CHUNK):
+                chunk = to_replace[start:start + _REPLACE_CHUNK]
+                emails = [email for occurrences, _client in chunk for email in occurrences]
+                _rmu(tag, emails, gone)
+                removed += len(emails)
+                _adu([_payload_inbound(tag, [client for _occurrences, client in chunk])])
+                added += len(chunk)
+        finally:
+            _prune_tracked_clients(tag, gone)
 
     batch, batch_size = [], 0
     for tag, _clients, _to_drop, _to_replace, to_add in plans:
@@ -727,8 +784,9 @@ def _reconcile_users(core, desired_by_tag: dict, inbound_defs: dict = None,
         _adu(batch)
         added += batch_size
 
-    for tag, clients, _to_drop, _to_replace, _to_add in plans:
-        _set_tracked_clients(core, tag, json.loads(json.dumps(clients)))
+    if update_tracked:
+        for tag, clients, _to_drop, _to_replace, _to_add in plans:
+            _set_tracked_clients(core, tag, [dict(c) for c in clients])
 
     return {"added": added, "removed": removed, "unchanged": unchanged,
             "skipped_tags": skipped_tags, "pending_users": pending_users}
@@ -860,7 +918,8 @@ def hot_reload(core, new_config: dict, allow_pending: bool = False):
             definitions[tag] = inbound
 
         try:
-            stats = reconcile_users(core, desired, definitions, allow_pending=allow_pending)
+            stats = reconcile_users(core, desired, definitions,
+                                    allow_pending=allow_pending, update_tracked=False)
         except Exception as exc:
             logger.warning(f"Hot reload failed ({exc}), falling back to full restart")
             return None

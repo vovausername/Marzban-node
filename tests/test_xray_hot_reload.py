@@ -727,3 +727,119 @@ def test_run_xray_api_respects_deadline(monkeypatch):
             hr._run_xray_api(["inbounduser", "-tag=x"], timeout=90)
     finally:
         hr._deadline_state.deadline = None
+
+
+def test_reconcile_parallelizes_live_user_listings_and_propagates_deadline(monkeypatch):
+    import threading
+
+    core = _Core(_config([_c("1.a")], [_c("2.b")]))
+    barrier = threading.Barrier(2, timeout=2.0)
+    seen_deadlines = []
+
+    def fake_list(tag, expected_users=0):
+        seen_deadlines.append(getattr(hr._deadline_state, "deadline", None))
+        barrier.wait()  # only passes if both inbounds are queried concurrently
+        if tag == "a":
+            return {"1.a": [("1.a", {"id": "uuid-1.a"}, 0)]}
+        return {"2.b": [("2.b", {"id": "uuid-2.b"}, 0)]}
+
+    monkeypatch.setattr(hr, "_list_live_users", fake_list)
+    stats = hr.reconcile_users(core, {"a": [_c("1.a")], "b": [_c("2.b")]})
+
+    assert stats["unchanged"] == 2
+    assert len(seen_deadlines) == 2
+    assert all(d is not None for d in seen_deadlines)
+
+
+def test_reconcile_lazily_skips_tracked_map_when_live_credentials_verify(monkeypatch):
+    core = _Core(_config([_c("1.a")]))
+    fake = FakeXray({"a": ["1.a"]})
+    fake.accounts[("a", "1.a")] = {"id": "uuid-1.a"}
+    _use_fake_xray(monkeypatch, fake)
+
+    tracked_list = core.config["inbounds"][0]["settings"]["clients"]
+    orig_lowercase_map = hr._lowercase_map
+    called_on = []
+
+    def spy_lowercase_map(clients):
+        called_on.append(clients)
+        return orig_lowercase_map(clients)
+
+    monkeypatch.setattr(hr, "_lowercase_map", spy_lowercase_map)
+    stats = hr.reconcile_users(core, {"a": [_c("1.a")]})
+
+    assert stats["unchanged"] == 1
+    assert all(arg is not tracked_list for arg in called_on)
+
+
+def test_reconcile_batches_tracked_pruning_across_replace_chunks_and_prunes_on_mid_error(monkeypatch):
+    emails = [f"{i}.u" for i in range(6)]
+    core = _Core(_config([_c(e, f"old-{e}") for e in emails]))
+    fake = FakeXray({"a": emails})
+    for e in emails:
+        fake.accounts[("a", e)] = {"id": f"old-{e}"}
+    _use_fake_xray(monkeypatch, fake)
+    monkeypatch.setattr(hr, "_REPLACE_CHUNK", 2)
+
+    orig_set = hr._set_tracked_clients
+    set_calls = []
+
+    def spy_set(c, tag, clients):
+        set_calls.append(len(clients))
+        return orig_set(c, tag, clients)
+
+    monkeypatch.setattr(hr, "_set_tracked_clients", spy_set)
+
+    # 3 replace chunks -> tracked pruning happens ONCE (0 remaining), plus 1 final write (6 clients)
+    stats = hr.reconcile_users(core, {"a": [_c(e, f"new-{e}") for e in emails]})
+    assert (stats["added"], stats["removed"]) == (6, 6)
+    assert set_calls == [0, 6]
+
+    # Now fail on the 2nd chunk's adu: finally must still prune chunks 0 and 1 (4 removed, 2 left).
+    core2 = _Core(_config([_c(e, f"old-{e}") for e in emails]))
+    fake2 = FakeXray({"a": emails})
+    for e in emails:
+        fake2.accounts[("a", e)] = {"id": f"old-{e}"}
+    adu_count = 0
+    orig_call = fake2.__call__
+
+    def fail_second_adu(args, payload=None, timeout=3):
+        nonlocal adu_count
+        if args[0] == "adu":
+            adu_count += 1
+            if adu_count == 2:
+                return "Added 0 user(s) in total."
+        return orig_call(args, payload=payload, timeout=timeout)
+
+    monkeypatch.setattr(hr, "_run_xray_api", fail_second_adu)
+    with pytest.raises(hr.HotReloadError):
+        hr.reconcile_users(core2, {"a": [_c(e, f"new-{e}") for e in emails]})
+
+    remaining = [c["email"] for c in core2.config["inbounds"][0]["settings"]["clients"]]
+    assert len(remaining) == 2
+
+
+def test_reconcile_update_tracked_false_and_shallow_copy(monkeypatch):
+    core = _Core(_config([_c("1.a")]))
+    fake = FakeXray({"a": ["1.a"]})
+    fake.accounts[("a", "1.a")] = {"id": "uuid-1.a"}
+    _use_fake_xray(monkeypatch, fake)
+
+    wanted_client = _c("1.a")
+    hr.reconcile_users(core, {"a": [wanted_client]}, update_tracked=False)
+    assert core.config["inbounds"][0]["settings"]["clients"][0] is not wanted_client
+
+    # update_tracked=True shallow-copies without JSON round-trip
+    monkeypatch.setattr(hr.json, "loads", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected json.loads")))
+    monkeypatch.setattr(hr, "_list_live_users", lambda tag, expected=0: {"1.a": [("1.a", {"id": "uuid-1.a"}, 0)]})
+    hr.reconcile_users(core, {"a": [wanted_client]}, update_tracked=True)
+    stored = core.config["inbounds"][0]["settings"]["clients"][0]
+    assert stored == wanted_client and stored is not wanted_client
+
+
+def test_cipher_name_uses_lru_cache():
+    hr._cipher_name.cache_clear()
+    assert hr._cipher_name("chacha20-ietf-poly1305") == "CHACHA20POLY1305"
+    assert hr._cipher_name("chacha20-ietf-poly1305") == "CHACHA20POLY1305"
+    assert hr._cipher_name.cache_info().hits >= 1
+

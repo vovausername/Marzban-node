@@ -13,8 +13,8 @@ import ssl
 import tempfile
 
 from cryptography import x509
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from certificate import generate_certificate
 
@@ -26,16 +26,18 @@ def test_returns_cert_and_key_pem_strings():
     assert pems["key"].startswith("-----BEGIN PRIVATE KEY-----")
 
 
-def test_cert_is_parseable_and_self_signed_rsa_4096():
+def test_cert_is_parseable_and_self_signed_ecdsa_p256():
     pems = generate_certificate()
     cert = x509.load_pem_x509_certificate(pems["cert"].encode())
 
     assert cert.subject == cert.issuer
     assert cert.subject.rfc4514_string() == "CN=Gozargah"
+    assert isinstance(cert.signature_hash_algorithm, hashes.SHA256)
 
     public_key = cert.public_key()
-    assert isinstance(public_key, rsa.RSAPublicKey)
-    assert public_key.key_size == 4096
+    assert isinstance(public_key, ec.EllipticCurvePublicKey)
+    assert isinstance(public_key.curve, ec.SECP256R1)
+    assert public_key.key_size == 256
 
 
 def test_cert_serial_number_is_positive_and_rfc5280_compliant():
