@@ -257,3 +257,75 @@ def test_wait_until_ready_detects_early_exit_and_honors_started_at():
         core.process.terminate()
         core.process.wait(timeout=5)
 
+
+def test_wait_until_ready_and_stop_drain_log_thread(monkeypatch):
+    import subprocess
+    import sys
+
+    def make_core():
+        core = xray.XRayCore.__new__(xray.XRayCore)
+        core.executable_path = sys.executable
+        core.assets_path = "/tmp"
+        core.version = None
+        core.process = None
+        core._config = None
+        core._routing_hash_cache = None
+        core._started_at = None
+        core._log_thread = None
+        core.restarting = False
+        core._logs_buffer = xray.deque(maxlen=100)
+        core._temp_log_buffers = {}
+        core._temp_log_buffers_snapshot = ()
+        core._log_buffers_lock = xray.threading.Lock()
+        core._on_start_funcs = []
+        core._on_stop_funcs = []
+        core._env = {}
+        return core
+
+    real_popen = subprocess.Popen
+
+    # 1. Early crash: wait_until_ready returns False only after log thread drained final line.
+    core1 = make_core()
+
+    def popen_crash(cmd, **kwargs):
+        return real_popen(
+            [sys.executable, "-c",
+             "import sys; sys.stdin.read(); print('fatal-crash-reason', file=sys.stderr, flush=True); sys.exit(1)"],
+            stdin=kwargs["stdin"],
+            stdout=kwargs["stdout"],
+            stderr=kwargs["stderr"],
+            universal_newlines=kwargs["universal_newlines"],
+        )
+
+    monkeypatch.setattr(xray.subprocess, "Popen", popen_crash)
+    core1.start(xray.XRayConfig({"inbounds": [], "outbounds": []}, peer_ip="127.0.0.1"))
+    assert xray.wait_until_ready(core1, timeout=2.0, poll_interval=0.1) is False
+    assert not core1._log_thread.is_alive()
+    with core1.get_logs() as logs:
+        assert "fatal-crash-reason" in list(logs)
+
+    # 2. Graceful stop: stop() drains log thread before closing stdout.
+    core2 = make_core()
+
+    def popen_sigterm(cmd, **kwargs):
+        return real_popen(
+            [sys.executable, "-c",
+             "import signal, sys, time; sys.stdin.read(); "
+             "signal.signal(signal.SIGTERM, lambda *_: (print('shutdown-line', flush=True), sys.exit(0))); "
+             "print('ready', flush=True); time.sleep(10)"],
+            stdin=kwargs["stdin"],
+            stdout=kwargs["stdout"],
+            stderr=kwargs["stderr"],
+            universal_newlines=kwargs["universal_newlines"],
+        )
+
+    monkeypatch.setattr(xray.subprocess, "Popen", popen_sigterm)
+    core2.start(xray.XRayConfig({"inbounds": [], "outbounds": []}, peer_ip="127.0.0.1"))
+    # Wait until child has installed SIGTERM handler and printed 'ready'
+    deadline = xray.time.monotonic() + 2.0
+    while "ready" not in list(core2._logs_buffer) and xray.time.monotonic() < deadline:
+        xray.time.sleep(0.01)
+    core2.stop()
+    assert not core2._log_thread.is_alive()
+    with core2.get_logs() as logs:
+        assert "shutdown-line" in list(logs)

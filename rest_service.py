@@ -132,6 +132,7 @@ class Service(object):
         self.core_version = self.core.get_version()
         self.config = None
         self._features_cache = None
+        self._updating_xray = False
         # Warm the CLI capability probe synchronously at startup so async
         # status routes (/, /ping) never spawn a subprocess on the event loop.
         _ = self.features
@@ -167,6 +168,25 @@ class Service(object):
             )
         return True
 
+    def _refresh_features(self) -> tuple:
+        version = getattr(self.core, "version", None)
+        probe_fn = xray_hot_reload._cli_supports_user_ops
+        cache_key = (version, XRAY_HOT_RELOAD_ENABLED, probe_fn)
+        features = ["keep-core", "ping-status", "gzip", "xray-repository", "json-config"]
+        try:
+            if XRAY_HOT_RELOAD_ENABLED and probe_fn(version):
+                features.append("sync-users")
+        except Exception:
+            pass
+        if XRAY_HOT_RELOAD_ENABLED and routing_sync.supported(version):
+            features.extend(("sync-routing", "repair-routing-base"))
+        result = tuple(features)
+        try:
+            self._features_cache = (cache_key, result)
+        except AttributeError:
+            pass
+        return result
+
     @property
     def features(self) -> list:
         """Optional protocol extensions this build understands, so a panel
@@ -182,27 +202,17 @@ class Service(object):
           are usable right now (hot reload on, Xray CLI new enough). Both
           take allow_pending and answer with pending_users.
         """
+        cached = getattr(self, "_features_cache", None)
+        if getattr(self, "_updating_xray", False) and cached is not None:
+            return list(cached[1])
+
         version = getattr(self.core, "version", None)
         probe_fn = xray_hot_reload._cli_supports_user_ops
         cache_key = (version, XRAY_HOT_RELOAD_ENABLED, probe_fn)
-        cached = getattr(self, "_features_cache", None)
         if cached is not None and cached[0] == cache_key:
             return list(cached[1])
 
-        features = ["keep-core", "ping-status", "gzip", "xray-repository", "json-config"]
-        try:
-            if XRAY_HOT_RELOAD_ENABLED and probe_fn(version):
-                features.append("sync-users")
-        except Exception:
-            pass
-        if XRAY_HOT_RELOAD_ENABLED and routing_sync.supported(version):
-            features.extend(("sync-routing", "repair-routing-base"))
-        result = tuple(features)
-        try:
-            self._features_cache = (cache_key, result)
-        except AttributeError:
-            pass
-        return list(result)
+        return list(Service._refresh_features(self))
 
     def response(self, **kwargs):
         return {
@@ -220,7 +230,7 @@ class Service(object):
         # core_lock: connect() can stop() a still-running core, which must
         # not interleave with another request's start()/stop()/restart()
         # touching the same core.process.
-        with xray_hot_reload.core_lock:
+        with xray_hot_reload.core_lock, xray_hot_reload.lifecycle_lock:
             previous_client_ip = self.client_ip
             self.session_id = uuid4()
             self.client_ip = request.client.host
@@ -261,7 +271,7 @@ class Service(object):
             )
 
     def disconnect(self):
-        with xray_hot_reload.core_lock:
+        with xray_hot_reload.core_lock, xray_hot_reload.lifecycle_lock:
             if self.connected:
                 logger.info(f'{self.client_ip} disconnected, Session ID = "{self.session_id}".')
 
@@ -297,7 +307,7 @@ class Service(object):
                 }
             )
 
-        with xray_hot_reload.core_lock:
+        with xray_hot_reload.core_lock, xray_hot_reload.lifecycle_lock:
             try:
                 self.core.start(config)
                 ready = wait_until_ready(self.core)
@@ -322,7 +332,7 @@ class Service(object):
     def stop(self, session_id: UUID = Body(embed=True)):
         self.match_session_id(session_id)
 
-        with xray_hot_reload.core_lock:
+        with xray_hot_reload.core_lock, xray_hot_reload.lifecycle_lock:
             try:
                 self.core.stop()
             except RuntimeError:
@@ -363,26 +373,27 @@ class Service(object):
             if stats is not None:
                 return self.response(hot_reloaded=True, **stats)
 
-            try:
-                self.core.restart(config)
-                ready = wait_until_ready(self.core)
-            except Exception as exc:
-                logger.error(f"Failed to restart core: {exc}")
-                raise HTTPException(
-                    status_code=503,
-                    detail=str(exc)
-                )
+            with xray_hot_reload.lifecycle_lock:
+                try:
+                    self.core.restart(config)
+                    ready = wait_until_ready(self.core)
+                except Exception as exc:
+                    logger.error(f"Failed to restart core: {exc}")
+                    raise HTTPException(
+                        status_code=503,
+                        detail=str(exc)
+                    )
 
-            if not ready:
-                with self.core.get_logs() as logs:
-                    last_log = logs[-1] if logs else ''
-                raise HTTPException(
-                    status_code=503,
-                    detail=last_log
-                )
+                if not ready:
+                    with self.core.get_logs() as logs:
+                        last_log = logs[-1] if logs else ''
+                    raise HTTPException(
+                        status_code=503,
+                        detail=last_log
+                    )
 
-            self.core.config = config
-            return self.response()
+                self.core.config = config
+                return self.response()
 
     def block_ip(
         self,
@@ -431,25 +442,28 @@ class Service(object):
 
         stage = "apply" if routing is not None else "check"
         if routing is None:
-            lock_wait_ms = 0.0
-            try:
-                result = routing_sync.check(self.core, desired_hash, base_hash,
-                                            observed_hash=observed_hash)
-            except (ValueError, xray_hot_reload.HotReloadError) as exc:
-                logger.warning(
-                    "Routing sync stage=%s outcome=%s lock_wait_ms=%.1f",
-                    stage, "apply_failed" if isinstance(exc, xray_hot_reload.HotReloadError) else "rejected",
-                    lock_wait_ms,
-                )
-                detail = str(exc)
-                if allow_base_repair and isinstance(exc, routing_sync.BaseRoutingMismatch):
-                    detail = {
-                        "code": "base_routing_mismatch",
-                        "current_base_hash": exc.current_base_hash,
-                        "expected_base_hash": base_hash,
-                        "observed_hash": exc.observed_hash,
-                    }
-                raise HTTPException(409, detail) from exc
+            lock_wait_started = time.monotonic()
+            with xray_hot_reload.lifecycle_lock:
+                lock_wait_ms = (time.monotonic() - lock_wait_started) * 1000
+                self.match_session_id(session_id)
+                try:
+                    result = routing_sync.check(self.core, desired_hash, base_hash,
+                                                observed_hash=observed_hash)
+                except (ValueError, xray_hot_reload.HotReloadError) as exc:
+                    logger.warning(
+                        "Routing sync stage=%s outcome=%s lock_wait_ms=%.1f",
+                        stage, "apply_failed" if isinstance(exc, xray_hot_reload.HotReloadError) else "rejected",
+                        lock_wait_ms,
+                    )
+                    detail = str(exc)
+                    if allow_base_repair and isinstance(exc, routing_sync.BaseRoutingMismatch):
+                        detail = {
+                            "code": "base_routing_mismatch",
+                            "current_base_hash": exc.current_base_hash,
+                            "expected_base_hash": base_hash,
+                            "observed_hash": exc.observed_hash,
+                        }
+                    raise HTTPException(409, detail) from exc
         else:
             lock_wait_started = time.monotonic()
             with xray_hot_reload.core_lock:
@@ -558,15 +572,19 @@ class Service(object):
         # internally, same as restart() — it must not interleave with a
         # concurrent connect/disconnect/start/stop/restart touching the
         # same core.process.
-        with xray_hot_reload.core_lock:
+        with xray_hot_reload.core_lock, xray_hot_reload.lifecycle_lock:
+            self._updating_xray = True
             try:
                 result = xray_updater.apply(prepared, self.core)
             except xray_updater.XrayUpdateError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
-            self.core_version = self.core.version
-            # Refresh features cache on this worker thread so async status
-            # endpoints don't probe the newly installed binary on the event loop.
-            _ = self.features
+            finally:
+                # Refresh features cache on this worker thread (for both
+                # success and rollback paths) while _updating_xray is still
+                # True so async status endpoints never probe on the event loop.
+                self._refresh_features()
+                self.core_version = self.core.version
+                self._updating_xray = False
             return result
 
     def check_for_update(self, session_id: UUID = Body(embed=True)):

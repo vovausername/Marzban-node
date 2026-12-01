@@ -667,3 +667,148 @@ def test_gzip_middleware_offloads_large_body_and_releases_buffer(monkeypatch):
     assert captured["retained_large_body"] is False
     assert captured["second"] == {"type": "http.disconnect"}
 
+
+def test_sync_routing_poll_waits_for_full_restart_and_sees_new_config(client, svc, monkeypatch):
+    import threading
+
+    sid = _connect(client)
+    monkeypatch.setattr(rest_service, "XRAY_HOT_RELOAD_ENABLED", True)
+    svc.core.version = "26.9.9"
+    svc.core.started = True
+
+    old_routing = {"rules": [{"ruleTag": "marzban-squad-1", "outboundTag": "direct"}]}
+    svc.core.config = {
+        "inbounds": [],
+        "outbounds": [{"tag": "direct"}],
+        "routing": {"rules": [{"outboundTag": "API"}, *old_routing["rules"]]},
+    }
+    old_hash = routing_sync.digest(old_routing)
+    base_hash = routing_sync.digest({"rules": []})
+
+    in_wait = threading.Event()
+    finish_wait = threading.Event()
+
+    def blocking_wait(core):
+        in_wait.set()
+        finish_wait.wait(timeout=5.0)
+        return True
+
+    monkeypatch.setattr(xray_hot_reload, "hot_reload", lambda *a, **kw: None)
+    monkeypatch.setattr(rest_service, "wait_until_ready", blocking_wait)
+
+    # Full restart switches routing back to empty base (no squad rules)
+    new_raw = {
+        "inbounds": [],
+        "outbounds": [{"tag": "direct"}],
+        "routing": {"rules": []},
+    }
+    restart_result = {}
+
+    def run_restart():
+        restart_result["res"] = client.post("/restart", json={"session_id": sid, "config": new_raw})
+
+    t_restart = threading.Thread(target=run_restart, daemon=True)
+    t_restart.start()
+    assert in_wait.wait(timeout=2.0)
+
+    poll_result = {}
+    poll_done = threading.Event()
+
+    def run_poll():
+        poll_result["res"] = client.post("/sync-routing", json={
+            "session_id": sid, "desired_hash": old_hash, "base_hash": base_hash,
+        })
+        poll_done.set()
+
+    t_poll = threading.Thread(target=run_poll, daemon=True)
+    t_poll.start()
+
+    # Poll must NOT return early with stale needs_config=False while restart is in wait_until_ready
+    assert not poll_done.wait(timeout=0.1)
+
+    finish_wait.set()
+    t_restart.join(timeout=2.0)
+    t_poll.join(timeout=2.0)
+
+    assert restart_result["res"].status_code == 200
+    assert poll_result["res"].status_code == 200
+    assert poll_result["res"].json()["needs_config"] is True
+
+
+def test_features_avoids_probing_during_update_xray_and_refreshes_on_success_and_rollback(
+    client, svc, monkeypatch
+):
+    import threading
+    from types import SimpleNamespace
+
+    sid = _connect(client)
+    monkeypatch.setattr(rest_service, "XRAY_HOT_RELOAD_ENABLED", True)
+    monkeypatch.setattr(rest_service, "XRAY_REMOTE_UPDATE_ENABLED", True)
+
+    probes = []
+
+    def fake_probe(version):
+        probes.append(version)
+        return version == "26.9.9"
+
+    monkeypatch.setattr(xray_hot_reload, "_cli_supports_user_ops", fake_probe)
+    svc.core.version = "25.1.0"
+    svc.core_version = "25.1.0"
+    assert "sync-users" not in svc.features
+    assert probes == ["25.1.0"]
+
+    monkeypatch.setattr(
+        rest_service.xray_updater,
+        "fetch_and_verify",
+        lambda version, repo: SimpleNamespace(version=version, repository=repo),
+    )
+
+    # 1. Success path: while apply() has mutated core.version mid-flight,
+    #    /ping must serve cached features without calling probe_fn.
+    in_apply = threading.Event()
+    finish_apply = threading.Event()
+
+    def fake_apply_ok(prepared, core):
+        core.version = "26.9.9"
+        in_apply.set()
+        finish_apply.wait(timeout=5.0)
+        return {"previous_version": "25.1.0", "new_version": "26.9.9"}
+
+    monkeypatch.setattr(rest_service.xray_updater, "apply", fake_apply_ok)
+
+    update_out = {}
+
+    def run_update():
+        update_out["res"] = client.post("/update-xray", json={"session_id": sid, "version": "v26.9.9"})
+
+    t = threading.Thread(target=run_update, daemon=True)
+    t.start()
+    assert in_apply.wait(timeout=2.0)
+
+    ping_mid = client.post("/ping", json={"session_id": sid})
+    assert ping_mid.status_code == 200
+    assert "sync-users" not in ping_mid.json()["features"]
+    assert probes == ["25.1.0"]  # no probe during update_xray
+
+    finish_apply.set()
+    t.join(timeout=2.0)
+    assert update_out["res"].status_code == 200
+    assert probes == ["25.1.0", "26.9.9"]  # warmed on worker thread before returning
+
+    ping_after = client.post("/ping", json={"session_id": sid})
+    assert "sync-users" in ping_after.json()["features"]
+    assert probes == ["25.1.0", "26.9.9"]  # served from warmed cache
+
+    # 2. Rollback path: apply() flips core.version, rolls back, and raises.
+    #    finally must still refresh cache and clear _updating_xray.
+    def fake_apply_rollback(prepared, core):
+        core.version = "26.10.0"
+        core.version = "26.9.9"
+        raise rest_service.xray_updater.XrayUpdateError("rolled back")
+
+    monkeypatch.setattr(rest_service.xray_updater, "apply", fake_apply_rollback)
+    res_fail = client.post("/update-xray", json={"session_id": sid, "version": "v26.10.0"})
+    assert res_fail.status_code == 400
+    assert svc._updating_xray is False
+    assert "sync-users" in svc.features
+    assert probes == ["25.1.0", "26.9.9", "26.9.9"]

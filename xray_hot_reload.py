@@ -75,6 +75,15 @@ _ADU_PROTOCOLS = frozenset({"vless", "vmess", "trojan", "shadowsocks"})
 # called standalone.
 core_lock = threading.RLock()
 
+# Narrower lock held only around process lifecycle transitions (start, stop,
+# full restart, update_xray) — NOT during sync_users or hot_reload user
+# reconciliation. Read-only routing polls (routing_sync.check) take only this
+# lock so they never stall behind long user syncs while still never observing
+# a stale core.config paired with a newly restarted process.
+# Lock ordering: always acquire core_lock before lifecycle_lock (never the
+# reverse).
+lifecycle_lock = threading.RLock()
+
 # xray version string -> whether its CLI has `api adu`/`api rmu`.
 _cli_probe_cache = {}
 

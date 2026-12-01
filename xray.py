@@ -26,6 +26,20 @@ def get_xray_version(executable_path: str):
         return m.groups()[0]
 
 
+_POPEN_TYPE = subprocess.Popen
+
+
+def _drain_log_thread(core, timeout: float = 1.0) -> None:
+    """Wait briefly for the log-capture thread to drain remaining pipe output
+    after the child process has exited (so callers reading get_logs() right
+    after a crash or stop don't miss the final lines)."""
+    log_thread = getattr(core, "_log_thread", None)
+    if (isinstance(log_thread, threading.Thread)
+            and log_thread is not threading.current_thread()
+            and log_thread.is_alive()):
+        log_thread.join(timeout=timeout)
+
+
 def wait_until_ready(core, timeout: float = None, poll_interval: float = None) -> bool:
     """Confirm a just-started/restarted core actually stayed up for the
     whole confirmation window — not merely that it came up at some point.
@@ -51,6 +65,7 @@ def wait_until_ready(core, timeout: float = None, poll_interval: float = None) -
         poll_interval = XRAY_START_POLL_INTERVAL
 
     if not core.started:
+        _drain_log_thread(core)
         return False
 
     started_at = getattr(core, "_started_at", None)
@@ -58,20 +73,25 @@ def wait_until_ready(core, timeout: float = None, poll_interval: float = None) -
 
     while True:
         if not core.started:
+            _drain_log_thread(core)
             return False
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         process = getattr(core, "process", None)
-        if isinstance(process, subprocess.Popen):
+        if isinstance(process, _POPEN_TYPE):
             try:
                 process.wait(timeout=remaining)
+                _drain_log_thread(core)
                 return False
             except subprocess.TimeoutExpired:
                 continue
         time.sleep(min(poll_interval, remaining))
 
-    return core.started
+    ready = core.started
+    if not ready:
+        _drain_log_thread(core)
+    return ready
 
 
 class XRayConfig(dict):
@@ -357,6 +377,7 @@ class XRayCore:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+        _drain_log_thread(self)
         if process.stdout is not None:
             try:
                 process.stdout.close()
