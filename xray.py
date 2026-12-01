@@ -425,64 +425,84 @@ class XRayCore:
             if self.config is None:
                 return
 
-            now = time.monotonic()
-            timestamps = getattr(self, "_crash_timestamps", None)
-            if timestamps is None:
-                timestamps = deque()
-                self._crash_timestamps = timestamps
-            cutoff = now - XRAY_AUTO_RESTART_WINDOW_SECONDS
-            while timestamps and timestamps[0] < cutoff:
-                timestamps.popleft()
+            expected_process = process
+            current_cancel = cancel_event
 
-            if len(timestamps) >= XRAY_AUTO_RESTART_MAX_ATTEMPTS:
-                logger.error(
-                    "Xray core crashed %d times within %.0fs; pausing auto-restart until panel intervenes",
-                    len(timestamps),
-                    XRAY_AUTO_RESTART_WINDOW_SECONDS,
-                )
-                return
-
-            timestamps.append(now)
-            attempt = len(timestamps)
-            delay = min(
-                self._WATCHDOG_BACKOFF_BASE * (2 ** (attempt - 1)),
-                self._WATCHDOG_BACKOFF_MAX,
-            )
-            logger.warning(
-                "Auto-restarting Xray core in %.1fs (attempt %d/%d)...",
-                delay,
-                attempt,
-                XRAY_AUTO_RESTART_MAX_ATTEMPTS,
-            )
-            if cancel_event.wait(timeout=delay):
-                return
-
-            import xray_hot_reload
-            with xray_hot_reload.core_lock, xray_hot_reload.lifecycle_lock:
-                if (cancel_event.is_set()
-                        or getattr(self, "_intentional_stop", False)
-                        or getattr(self, "restarting", False)
-                        or self.started
-                        or self.process is not process
-                        or self.config is None):
+            while True:
+                if current_cancel.is_set() or getattr(self, "_intentional_stop", False):
                     return
-                self.restarting = True
-                try:
+
+                now = time.monotonic()
+                timestamps = getattr(self, "_crash_timestamps", None)
+                if timestamps is None:
+                    timestamps = deque()
+                    self._crash_timestamps = timestamps
+                cutoff = now - XRAY_AUTO_RESTART_WINDOW_SECONDS
+                while timestamps and timestamps[0] < cutoff:
+                    timestamps.popleft()
+
+                if len(timestamps) >= XRAY_AUTO_RESTART_MAX_ATTEMPTS:
+                    logger.error(
+                        "Xray core crashed %d times within %.0fs; pausing auto-restart until panel intervenes",
+                        len(timestamps),
+                        XRAY_AUTO_RESTART_WINDOW_SECONDS,
+                    )
+                    return
+
+                timestamps.append(now)
+                attempt = len(timestamps)
+                delay = min(
+                    self._WATCHDOG_BACKOFF_BASE * (2 ** (attempt - 1)),
+                    self._WATCHDOG_BACKOFF_MAX,
+                )
+                logger.warning(
+                    "Auto-restarting Xray core in %.1fs (attempt %d/%d)...",
+                    delay,
+                    attempt,
+                    XRAY_AUTO_RESTART_MAX_ATTEMPTS,
+                )
+                if current_cancel.wait(timeout=delay):
+                    return
+
+                import xray_hot_reload
+                with xray_hot_reload.core_lock, xray_hot_reload.lifecycle_lock:
+                    if (current_cancel.is_set()
+                            or getattr(self, "_intentional_stop", False)
+                            or getattr(self, "restarting", False)
+                            or self.started
+                            or self.process is not expected_process
+                            or self.config is None):
+                        return
+                    self.restarting = True
+                    ready = False
+                    try:
+                        _drain_log_thread(self)
+                        self.process = None
+                        self._started_at = None
+                        self._start_with_bind_retry(self.config)
+                        ready = wait_until_ready(self)
+                    except Exception as exc:
+                        logger.error("Xray core auto-restart failed: %s", exc)
+                    finally:
+                        self.restarting = False
+
+                    if ready and self.started:
+                        logger.warning("Xray core auto-restarted successfully")
+                        return
+
+                    if not ready:
+                        logger.error("Xray core auto-restart failed: process did not stay up")
+
+                    # Replacement died during startup/confirmation; its own
+                    # watchdog exited while `restarting` was True, so clean up
+                    # and keep retrying with our remaining attempt budget.
                     _drain_log_thread(self)
                     self.process = None
                     self._started_at = None
-                    self._start_with_bind_retry(self.config)
-                    ready = wait_until_ready(self)
-                except Exception as exc:
-                    logger.error("Xray core auto-restart failed: %s", exc)
-                    return
-                finally:
-                    self.restarting = False
-
-                if ready:
-                    logger.warning("Xray core auto-restarted successfully")
-                else:
-                    logger.error("Xray core auto-restart failed: process did not stay up")
+                    expected_process = None
+                    self._cancel_watchdog()
+                    current_cancel = threading.Event()
+                    self._watchdog_cancel = current_cancel
 
         thread = threading.Thread(target=watch, daemon=True)
         thread.start()

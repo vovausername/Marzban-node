@@ -256,11 +256,10 @@ class Service(object):
                     logger.warning(
                         f'New connection from {self.client_ip}, '
                         'Core control access was taken away from previous client.')
-                    if self.core.started:
-                        try:
-                            self.core.stop()
-                        except RuntimeError:
-                            pass
+                    try:
+                        self.core.stop()
+                    except RuntimeError:
+                        pass
 
             self.connected = True
             logger.info(f'{self.client_ip} connected, Session ID = "{self.session_id}".')
@@ -279,11 +278,10 @@ class Service(object):
             self.client_ip = None
             self.connected = False
 
-            if self.core.started:
-                try:
-                    self.core.stop()
-                except RuntimeError:
-                    pass
+            try:
+                self.core.stop()
+            except RuntimeError:
+                pass
 
             return self.response()
 
