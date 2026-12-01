@@ -12,6 +12,11 @@ services:
       - NET_ADMIN
       - NET_RAW
 
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
     # env_file: .env
     environment:
       SSL_CERT_FILE: "/var/lib/marzban-node/ssl_cert.pem"

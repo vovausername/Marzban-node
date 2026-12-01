@@ -141,6 +141,23 @@ XRAY_INBOUNDUSER_TIMEOUT_SECONDS = config("XRAY_INBOUNDUSER_TIMEOUT_SECONDS", ca
 XRAY_START_CONFIRM_SECONDS = config("XRAY_START_CONFIRM_SECONDS", cast=float, default=3.0)
 XRAY_START_POLL_INTERVAL = config("XRAY_START_POLL_INTERVAL", cast=float, default=0.1)
 
+# Soft Go heap memory limit passed to the Xray process via GOMEMLIMIT so the
+# Go GC sheds memory proactively before the Linux OOM-killer terminates Xray.
+# - "auto" (default): inherit GOMEMLIMIT from the environment if already set,
+#   otherwise compute ~80% of container/host RAM (leaving at least 128 MiB for
+#   Python and OS buffers).
+# - "off" / "none" / "false" / "0": disable automatic GOMEMLIMIT injection.
+# - Any Go memory size string (e.g. "512MiB", "2GiB"): pass directly to Xray.
+XRAY_GOMEMLIMIT = config("XRAY_GOMEMLIMIT", default="auto")
+
+# Watchdog that automatically restarts Xray with its last confirmed config if
+# the process exits unexpectedly (e.g. OOM-kill / SIGKILL or Go panic).
+# Bounded to XRAY_AUTO_RESTART_MAX_ATTEMPTS within
+# XRAY_AUTO_RESTART_WINDOW_SECONDS so a broken config never crash-loops forever.
+XRAY_AUTO_RESTART_ENABLED = config("XRAY_AUTO_RESTART_ENABLED", cast=bool, default=True)
+XRAY_AUTO_RESTART_MAX_ATTEMPTS = config("XRAY_AUTO_RESTART_MAX_ATTEMPTS", cast=int, default=5)
+XRAY_AUTO_RESTART_WINDOW_SECONDS = config("XRAY_AUTO_RESTART_WINDOW_SECONDS", cast=float, default=300.0)
+
 # Repo whose GitHub Releases are checked for a newer marzban-node version.
 # Used both to answer "is an update available" and as the guard for
 # panel-triggered node updates (node_updater.py refuses to schedule one,

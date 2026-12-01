@@ -10,7 +10,10 @@ from logger import logger
 
 
 _CODE = b"MARZBAN"
+_ASSET_PREFIX = "marzban-routing-"
+_ASSET_SUFFIX = ".dat"
 _DOMAIN_TYPES = {"keyword": 0, "domain": 2, "full": 3}
+_ROUTING_ASSET_FIELDS = ("domain", "domains", "ip", "source", "sourceIP", "localIP")
 
 
 def _varint(value):
@@ -67,7 +70,7 @@ def _ip_asset(values):
 
 
 def _publish_asset(directory, kind, content):
-    filename = f"marzban-routing-{kind}-{hashlib.sha256(content).hexdigest()}.dat"
+    filename = f"{_ASSET_PREFIX}{kind}-{hashlib.sha256(content).hexdigest()}{_ASSET_SUFFIX}"
     path = directory / filename
     reference = f"ext:{filename}:{_CODE.decode()}"
     try:
@@ -86,6 +89,63 @@ def _publish_asset(directory, kind, content):
         finally:
             temp_path.unlink(missing_ok=True)
     return reference
+
+
+def _referenced_asset_names(routing):
+    names = set()
+    if not isinstance(routing, dict):
+        return names
+    prefix = f"ext:{_ASSET_PREFIX}"
+    for rule in routing.get("rules", []):
+        if not isinstance(rule, dict):
+            continue
+        for field in _ROUTING_ASSET_FIELDS:
+            values = rule.get(field)
+            if not isinstance(values, list):
+                continue
+            for value in values:
+                if isinstance(value, str) and value.startswith(prefix):
+                    parts = value.split(":", 2)
+                    if len(parts) >= 2 and parts[1].endswith(_ASSET_SUFFIX):
+                        names.add(parts[1])
+    return names
+
+
+def cleanup_unused_assets(assets_path, active_routing=None, *, keep_recent: int = 2) -> int:
+    """Remove stale generated marzban-routing-*.dat files not referenced by
+    `active_routing`, keeping at most `keep_recent` newest inactive files as a
+    short-term buffer. Best-effort: never raises on filesystem errors."""
+    if not assets_path:
+        return 0
+    directory = Path(assets_path)
+    active = _referenced_asset_names(active_routing)
+    candidates = []
+    try:
+        for entry in directory.iterdir():
+            name = entry.name
+            if not (name.startswith(_ASSET_PREFIX) and name.endswith(_ASSET_SUFFIX)):
+                continue
+            if name in active:
+                continue
+            try:
+                stat_result = entry.stat()
+            except OSError:
+                continue
+            if entry.is_file():
+                candidates.append((stat_result.st_mtime_ns, entry))
+    except OSError as exc:
+        logger.debug("Could not scan routing assets directory for cleanup: %s", exc)
+        return 0
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    removed = 0
+    for _, path in candidates[max(0, keep_recent):]:
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def with_cached_matchers(routing, assets_path):

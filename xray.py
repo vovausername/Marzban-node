@@ -1,5 +1,6 @@
 import atexit
 import json
+import os
 import re
 import subprocess
 import threading
@@ -9,12 +10,91 @@ from contextlib import contextmanager
 from typing import Union
 
 from config import (DEBUG, SSL_CERT_FILE, SSL_KEY_FILE, XRAY_API_HOST,
-                    XRAY_API_PORT, XRAY_HOT_RELOAD_ENABLED,
-                    XRAY_LOCAL_API_PORT, XRAY_START_CONFIRM_SECONDS,
-                    XRAY_START_POLL_INTERVAL, INBOUNDS)
+                    XRAY_API_PORT, XRAY_AUTO_RESTART_ENABLED,
+                    XRAY_AUTO_RESTART_MAX_ATTEMPTS,
+                    XRAY_AUTO_RESTART_WINDOW_SECONDS, XRAY_GOMEMLIMIT,
+                    XRAY_HOT_RELOAD_ENABLED, XRAY_LOCAL_API_PORT,
+                    XRAY_START_CONFIRM_SECONDS, XRAY_START_POLL_INTERVAL,
+                    INBOUNDS)
 from logger import logger
-from routing_assets import prepare_routing
+from routing_assets import cleanup_unused_assets, prepare_routing
 from routing_sync import supported as supports_routing_sync
+
+
+_CGROUP_V2_MEM_MAX = "/sys/fs/cgroup/memory.max"
+_CGROUP_V1_MEM_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+_PROC_MEMINFO = "/proc/meminfo"
+_UNLIMITED_CGROUP_THRESHOLD = 1 << 60
+_GOMEMLIMIT_MIN_RESERVE_BYTES = 128 * 1024 * 1024
+_GOMEMLIMIT_MIN_LIMIT_BYTES = 64 * 1024 * 1024
+_GOMEMLIMIT_RESERVE_RATIO = 0.20
+
+
+def _read_cgroup_memory_limit_bytes():
+    for path in (_CGROUP_V2_MEM_MAX, _CGROUP_V1_MEM_LIMIT):
+        try:
+            with open(path) as f:
+                raw = f.read().strip()
+        except OSError:
+            continue
+        if not raw or raw == "max":
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            continue
+        if 0 < value < _UNLIMITED_CGROUP_THRESHOLD:
+            return value
+    return None
+
+
+def _read_memtotal_bytes():
+    try:
+        with open(_PROC_MEMINFO) as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        amount = int(parts[1])
+                        if len(parts) >= 3 and parts[2].lower() == "kb":
+                            amount *= 1024
+                        return amount
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _compute_auto_gomemlimit():
+    limits = [v for v in (_read_cgroup_memory_limit_bytes(), _read_memtotal_bytes()) if v and v > 0]
+    if not limits:
+        return None
+    total = min(limits)
+    reserve = max(_GOMEMLIMIT_MIN_RESERVE_BYTES, int(total * _GOMEMLIMIT_RESERVE_RATIO))
+    limit_bytes = total - reserve
+    if limit_bytes < _GOMEMLIMIT_MIN_LIMIT_BYTES:
+        return None
+    return f"{limit_bytes // (1024 * 1024)}MiB"
+
+
+def build_xray_env(assets_path: str, base_env: dict = None, gomemlimit: str = None) -> dict:
+    """Build the environment passed to the Xray subprocess, inheriting parent
+    env vars (GOGC, TZ, etc.), setting XRAY_LOCATION_ASSET, and configuring
+    GOMEMLIMIT unless explicitly disabled."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["XRAY_LOCATION_ASSET"] = assets_path
+
+    setting = (XRAY_GOMEMLIMIT if gomemlimit is None else gomemlimit).strip()
+    lower = setting.lower()
+    if lower in ("", "off", "none", "false", "0"):
+        return env
+    if lower == "auto":
+        if not env.get("GOMEMLIMIT", "").strip():
+            auto_limit = _compute_auto_gomemlimit()
+            if auto_limit:
+                env["GOMEMLIMIT"] = auto_limit
+    else:
+        env["GOMEMLIMIT"] = setting
+    return env
 
 
 def get_xray_version(executable_path: str):
@@ -208,6 +288,9 @@ class XRayConfig(dict):
 
 
 class XRayCore:
+    _WATCHDOG_BACKOFF_BASE = 1.0
+    _WATCHDOG_BACKOFF_MAX = 30.0
+
     def __init__(self,
                  executable_path: str = "/usr/bin/xray",
                  assets_path: str = "/usr/share/xray"):
@@ -220,6 +303,10 @@ class XRayCore:
         self._routing_hash_cache = None
         self._started_at = None
         self._log_thread = None
+        self._watchdog_thread = None
+        self._watchdog_cancel = threading.Event()
+        self._intentional_stop = False
+        self._crash_timestamps = deque()
         self.restarting = False
 
         self._logs_buffer = deque(maxlen=100)
@@ -228,9 +315,9 @@ class XRayCore:
         self._log_buffers_lock = threading.Lock()
         self._on_start_funcs = []
         self._on_stop_funcs = []
-        self._env = {
-            "XRAY_LOCATION_ASSET": assets_path
-        }
+        self._env = build_xray_env(assets_path)
+        if self._env.get("GOMEMLIMIT"):
+            logger.info("Xray GOMEMLIMIT=%s", self._env["GOMEMLIMIT"])
 
         atexit.register(lambda: self.stop() if self.started else None)
 
@@ -302,6 +389,106 @@ class XRayCore:
         thread.start()
         return thread
 
+    def _cancel_watchdog(self):
+        cancel = getattr(self, "_watchdog_cancel", None)
+        if cancel is not None:
+            cancel.set()
+
+    def _start_watchdog(self, process):
+        if not XRAY_AUTO_RESTART_ENABLED or not isinstance(process, _POPEN_TYPE):
+            return None
+
+        self._cancel_watchdog()
+        cancel_event = threading.Event()
+        self._watchdog_cancel = cancel_event
+
+        def watch():
+            try:
+                returncode = process.wait()
+            except OSError:
+                return
+
+            if (cancel_event.is_set()
+                    or getattr(self, "_intentional_stop", False)
+                    or getattr(self, "restarting", False)
+                    or self.process is not process):
+                return
+
+            if returncode in (-9, 137):
+                logger.error(
+                    "Xray core exited unexpectedly with code %s (SIGKILL — likely OOM-killed)",
+                    returncode,
+                )
+            else:
+                logger.error("Xray core exited unexpectedly with code %s", returncode)
+
+            if self.config is None:
+                return
+
+            now = time.monotonic()
+            timestamps = getattr(self, "_crash_timestamps", None)
+            if timestamps is None:
+                timestamps = deque()
+                self._crash_timestamps = timestamps
+            cutoff = now - XRAY_AUTO_RESTART_WINDOW_SECONDS
+            while timestamps and timestamps[0] < cutoff:
+                timestamps.popleft()
+
+            if len(timestamps) >= XRAY_AUTO_RESTART_MAX_ATTEMPTS:
+                logger.error(
+                    "Xray core crashed %d times within %.0fs; pausing auto-restart until panel intervenes",
+                    len(timestamps),
+                    XRAY_AUTO_RESTART_WINDOW_SECONDS,
+                )
+                return
+
+            timestamps.append(now)
+            attempt = len(timestamps)
+            delay = min(
+                self._WATCHDOG_BACKOFF_BASE * (2 ** (attempt - 1)),
+                self._WATCHDOG_BACKOFF_MAX,
+            )
+            logger.warning(
+                "Auto-restarting Xray core in %.1fs (attempt %d/%d)...",
+                delay,
+                attempt,
+                XRAY_AUTO_RESTART_MAX_ATTEMPTS,
+            )
+            if cancel_event.wait(timeout=delay):
+                return
+
+            import xray_hot_reload
+            with xray_hot_reload.core_lock, xray_hot_reload.lifecycle_lock:
+                if (cancel_event.is_set()
+                        or getattr(self, "_intentional_stop", False)
+                        or getattr(self, "restarting", False)
+                        or self.started
+                        or self.process is not process
+                        or self.config is None):
+                    return
+                self.restarting = True
+                try:
+                    _drain_log_thread(self)
+                    self.process = None
+                    self._started_at = None
+                    self._start_with_bind_retry(self.config)
+                    ready = wait_until_ready(self)
+                except Exception as exc:
+                    logger.error("Xray core auto-restart failed: %s", exc)
+                    return
+                finally:
+                    self.restarting = False
+
+                if ready:
+                    logger.warning("Xray core auto-restarted successfully")
+                else:
+                    logger.error("Xray core auto-restart failed: process did not stay up")
+
+        thread = threading.Thread(target=watch, daemon=True)
+        thread.start()
+        self._watchdog_thread = thread
+        return thread
+
     @contextmanager
     def get_logs(self):
         buf = deque(self._logs_buffer, maxlen=100)
@@ -333,12 +520,17 @@ class XRayCore:
         if self.started is True:
             raise RuntimeError("Xray is started already")
 
+        self._intentional_stop = False
+        self._cancel_watchdog()
+
         if config.get('log', {}).get('logLevel') in ('none', 'error'):
             config['log']['logLevel'] = 'warning'
 
         wire_config = config
+        prepared_routing = None
         if XRAY_HOT_RELOAD_ENABLED and supports_routing_sync(self.version) and "routing" in config:
-            wire_config = {**config, "routing": prepare_routing(config["routing"], self.assets_path)}
+            prepared_routing = prepare_routing(config["routing"], self.assets_path)
+            wire_config = {**config, "routing": prepared_routing}
         payload = json.dumps(wire_config)
 
         cmd = [
@@ -360,13 +552,19 @@ class XRayCore:
         self.process.stdin.close()
         self._started_at = time.monotonic()
 
+        if prepared_routing is not None:
+            cleanup_unused_assets(self.assets_path, prepared_routing)
+
         self._log_thread = self.__capture_process_logs()
+        self._start_watchdog(self.process)
 
         # execute on start functions
         for func in self._on_start_funcs:
             threading.Thread(target=func).start()
 
     def stop(self):
+        self._intentional_stop = True
+        self._cancel_watchdog()
         if not self.started:
             return
 
@@ -398,6 +596,9 @@ class XRayCore:
         self.restarting = True
         try:
             logger.warning("Restarting Xray core...")
+            timestamps = getattr(self, "_crash_timestamps", None)
+            if timestamps is not None:
+                timestamps.clear()
             self.stop()
             self._start_with_bind_retry(config)
         finally:
