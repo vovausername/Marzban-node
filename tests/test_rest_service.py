@@ -84,6 +84,7 @@ def test_base_reports_connected_started_and_version(client, svc):
     data = res.json()
     assert data == {
         "connected": False, "started": False, "core_version": "test-version",
+        "xray_boot_id": None,
         # No real Xray binary in tests, so "sync-users" is not advertised.
         "features": ["keep-core", "ping-status", "gzip", "xray-repository", "json-config"],
     }
@@ -812,3 +813,70 @@ def test_features_avoids_probing_during_update_xray_and_refreshes_on_success_and
     assert svc._updating_xray is False
     assert "sync-users" in svc.features
     assert probes == ["25.1.0", "26.9.9", "26.9.9"]
+
+
+def test_xray_boot_id_reported_in_ping_and_update_xray(client, svc, monkeypatch):
+    sid = _connect(client)
+    svc.core.version = "26.1.0"
+    svc.core.boot_id = "boot-aaa"
+    ping_res = client.post("/ping", json={"session_id": sid})
+    assert ping_res.status_code == 200
+    assert ping_res.json()["xray_boot_id"] == "boot-aaa"
+
+    monkeypatch.setattr(rest_service, "XRAY_REMOTE_UPDATE_ENABLED", True)
+    monkeypatch.setattr(rest_service.xray_updater, "fetch_and_verify", lambda v, r: {"version": v})
+
+    def fake_apply(prepared, core):
+        core.version = "26.2.0"
+        core.boot_id = "boot-bbb"
+        return {"previous_version": "26.1.0", "new_version": "26.2.0"}
+
+    monkeypatch.setattr(rest_service.xray_updater, "apply", fake_apply)
+    upd = client.post("/update-xray", json={"session_id": sid, "version": "v26.2.0"})
+    assert upd.status_code == 200
+    assert upd.json()["xray_boot_id"] == "boot-bbb"
+
+    ping_after = client.post("/ping", json={"session_id": sid})
+    assert ping_after.json()["xray_boot_id"] == "boot-bbb"
+
+
+def test_xray_core_boot_id_rotates_on_start_and_clears_on_stop(monkeypatch):
+    import io
+    import xray as xray_mod
+
+    class _FakeProc:
+        def __init__(self):
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("")
+            self._rc = None
+
+        def poll(self):
+            return self._rc
+
+        def terminate(self):
+            self._rc = 0
+
+        def wait(self, timeout=None):
+            self._rc = 0
+            return 0
+
+    monkeypatch.setattr(xray_mod, "get_xray_version", lambda _p: "26.9.9")
+    monkeypatch.setattr(xray_mod, "XRAY_AUTO_RESTART_ENABLED", False)
+    monkeypatch.setattr(xray_mod.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+
+    core = xray_mod.XRayCore("/fake/xray", "/fake/assets")
+    assert core.boot_id is None
+
+    core.start({"inbounds": [], "outbounds": []})
+    first_boot = core.boot_id
+    assert isinstance(first_boot, str) and len(first_boot) == 32
+
+    core.stop()
+    assert core.boot_id is None
+
+    core.start({"inbounds": [], "outbounds": []})
+    second_boot = core.boot_id
+    assert isinstance(second_boot, str) and len(second_boot) == 32
+    assert second_boot != first_boot
+    core.stop()
+

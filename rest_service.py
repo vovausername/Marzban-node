@@ -219,6 +219,7 @@ class Service(object):
             "connected": self.connected,
             "started": self.core.started,
             "core_version": self.core_version,
+            "xray_boot_id": getattr(self.core, "boot_id", None),
             "features": self.features,
             **kwargs
         }
@@ -583,6 +584,8 @@ class Service(object):
                 self._refresh_features()
                 self.core_version = self.core.version
                 self._updating_xray = False
+            if isinstance(result, dict):
+                result = {**result, "xray_boot_id": getattr(self.core, "boot_id", None)}
             return result
 
     def check_for_update(self, session_id: UUID = Body(embed=True)):

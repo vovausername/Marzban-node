@@ -8,6 +8,7 @@ import time
 from collections import deque
 from contextlib import contextmanager
 from typing import Union
+from uuid import uuid4
 
 from config import (DEBUG, SSL_CERT_FILE, SSL_KEY_FILE, XRAY_API_HOST,
                     XRAY_API_PORT, XRAY_AUTO_RESTART_ENABLED,
@@ -302,6 +303,7 @@ class XRayCore:
         self._config = None
         self._routing_hash_cache = None
         self._started_at = None
+        self.boot_id = None
         self._log_thread = None
         self._watchdog_thread = None
         self._watchdog_cancel = threading.Event()
@@ -479,6 +481,7 @@ class XRayCore:
                         _drain_log_thread(self)
                         self.process = None
                         self._started_at = None
+                        self.boot_id = None
                         self._start_with_bind_retry(self.config)
                         ready = wait_until_ready(self)
                     except Exception as exc:
@@ -499,6 +502,7 @@ class XRayCore:
                     _drain_log_thread(self)
                     self.process = None
                     self._started_at = None
+                    self.boot_id = None
                     expected_process = None
                     self._cancel_watchdog()
                     current_cancel = threading.Event()
@@ -571,6 +575,7 @@ class XRayCore:
         self.process.stdin.flush()
         self.process.stdin.close()
         self._started_at = time.monotonic()
+        self.boot_id = uuid4().hex
 
         if prepared_routing is not None:
             cleanup_unused_assets(self.assets_path, prepared_routing)
@@ -603,6 +608,7 @@ class XRayCore:
                 pass
         self.process = None
         self._started_at = None
+        self.boot_id = None
         logger.warning("Xray core stopped")
 
         # execute on stop functions
@@ -674,6 +680,7 @@ class XRayCore:
                 last_log = logs[-1] if logs else ''
             self.process = None
             self._started_at = None
+            self.boot_id = None
 
             if attempt == len(delays) or "address already in use" not in last_log.lower():
                 return  # give up, or not our failure mode — caller reports it as before
