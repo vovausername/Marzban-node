@@ -562,3 +562,85 @@ def test_sync_routing_rejected_log_includes_reason(monkeypatch, caplog):
         for rec in caplog.records
     )
 
+
+def test_run_xray_api_converts_broken_pipe_to_hot_reload_error_and_reaps(monkeypatch):
+    cleaned = {"killed": False, "waited": False, "closed": 0}
+
+    class FakePipe:
+        def close(self):
+            cleaned["closed"] += 1
+
+    class FakeProc:
+        returncode = None
+        stdin = FakePipe()
+        stdout = FakePipe()
+        stderr = FakePipe()
+
+        def poll(self):
+            return self.returncode
+
+        def communicate(self, input=None, timeout=None):
+            raise BrokenPipeError("broken pipe mid-payload")
+
+        def kill(self):
+            cleaned["killed"] = True
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            cleaned["waited"] = True
+            return self.returncode
+
+    monkeypatch.setattr(hot.subprocess, "Popen", lambda *a, **kw: FakeProc())
+    with pytest.raises(hot.HotReloadError, match="broken pipe"):
+        hot._run_xray_api(["adu", "stdin:"], payload='{"inbounds": []}', timeout=5)
+
+    assert cleaned["killed"] is True
+    assert cleaned["waited"] is True
+    assert cleaned["closed"] == 3
+    with hot._active_api_procs_lock:
+        assert not hot._active_api_procs
+
+
+def test_start_cleans_up_process_on_stdin_broken_pipe(monkeypatch, tmp_path):
+    core = _make_test_core(monkeypatch, tmp_path)
+    cfg = xray.XRayConfig({"inbounds": [], "outbounds": []}, peer_ip="127.0.0.1")
+    cleaned = {"killed": False, "waited": False, "closed": 0}
+
+    class BrokenStdin:
+        def write(self, _data):
+            raise BrokenPipeError("child exited early")
+
+        def flush(self):
+            pass
+
+        def close(self):
+            cleaned["closed"] += 1
+
+    class FakeStdout:
+        def close(self):
+            cleaned["closed"] += 1
+
+    class FakeProc:
+        stdin = BrokenStdin()
+        stdout = FakeStdout()
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            cleaned["killed"] = True
+
+        def wait(self, timeout=None):
+            cleaned["waited"] = True
+            return -9
+
+    monkeypatch.setattr(xray.subprocess, "Popen", lambda *a, **kw: FakeProc())
+    with pytest.raises(BrokenPipeError):
+        core.start(cfg)
+
+    assert core.process is None
+    assert cleaned["killed"] is True
+    assert cleaned["waited"] is True
+    assert cleaned["closed"] == 2
+
+

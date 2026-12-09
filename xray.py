@@ -493,7 +493,8 @@ class XRayCore:
                             "Xray core auto-restart waiting for core_lock to be released..."
                         )
                         logged_lock_wait = True
-                    xray_hot_reload.abort_active_api_calls()
+                    if not self.started:
+                        xray_hot_reload.abort_active_api_calls()
 
                 try:
                     if logged_lock_wait:
@@ -609,7 +610,7 @@ class XRayCore:
             '-config',
             'stdin:'
         ]
-        self.process = subprocess.Popen(
+        process = subprocess.Popen(
             cmd,
             env=self._env,
             stdin=subprocess.PIPE,
@@ -617,9 +618,29 @@ class XRayCore:
             stdout=subprocess.PIPE,
             universal_newlines=True
         )
-        self.process.stdin.write(payload)
-        self.process.stdin.flush()
-        self.process.stdin.close()
+        try:
+            process.stdin.write(payload)
+            process.stdin.flush()
+            process.stdin.close()
+        except Exception:
+            for pipe in (process.stdin, process.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            try:
+                if process.poll() is None:
+                    process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            self.process = None
+            raise
+        self.process = process
         self._started_at = time.monotonic()
         self.boot_id = uuid4().hex
 

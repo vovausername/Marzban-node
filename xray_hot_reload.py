@@ -305,33 +305,51 @@ def _run_xray_api(args: list, payload: str = None, timeout: int = 3, assets_path
         *args[1:],
     ]
     env = _build_api_env(assets_path)
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+    except OSError as exc:
+        raise HotReloadError(f"xray api {args[0]} failed to start: {exc}") from exc
+
+    def _cleanup_proc():
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+        for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
     with _active_api_procs_lock:
         _active_api_procs.add(proc)
     try:
         if core is not None and not core.started:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            proc.communicate()
+            _cleanup_proc()
             raise HotReloadError(f"xray api {args[0]} aborted: Xray core is not running")
         try:
             stdout, stderr = proc.communicate(input=payload, timeout=timeout + 12)
         except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            proc.communicate()
+            _cleanup_proc()
             raise HotReloadError(f"xray api {args[0]} timed out")
+        except (OSError, ValueError) as exc:
+            _cleanup_proc()
+            if core is not None and not core.started:
+                raise HotReloadError(f"xray api {args[0]} aborted: Xray core exited") from exc
+            raise HotReloadError(f"xray api {args[0]} failed: {exc}") from exc
     finally:
         with _active_api_procs_lock:
             _active_api_procs.discard(proc)
