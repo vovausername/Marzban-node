@@ -26,9 +26,9 @@ _CGROUP_V2_MEM_MAX = "/sys/fs/cgroup/memory.max"
 _CGROUP_V1_MEM_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
 _PROC_MEMINFO = "/proc/meminfo"
 _UNLIMITED_CGROUP_THRESHOLD = 1 << 60
-_GOMEMLIMIT_MIN_RESERVE_BYTES = 128 * 1024 * 1024
+_GOMEMLIMIT_MIN_RESERVE_BYTES = 192 * 1024 * 1024
 _GOMEMLIMIT_MIN_LIMIT_BYTES = 64 * 1024 * 1024
-_GOMEMLIMIT_RESERVE_RATIO = 0.20
+_GOMEMLIMIT_RESERVE_RATIO = 0.25
 
 
 def _read_cgroup_memory_limit_bytes():
@@ -65,11 +65,17 @@ def _read_memtotal_bytes():
     return None
 
 
-def _compute_auto_gomemlimit():
+def _get_total_memory_bytes():
     limits = [v for v in (_read_cgroup_memory_limit_bytes(), _read_memtotal_bytes()) if v and v > 0]
     if not limits:
         return None
-    total = min(limits)
+    return min(limits)
+
+
+def _compute_auto_gomemlimit():
+    total = _get_total_memory_bytes()
+    if not total:
+        return None
     reserve = max(_GOMEMLIMIT_MIN_RESERVE_BYTES, int(total * _GOMEMLIMIT_RESERVE_RATIO))
     limit_bytes = total - reserve
     if limit_bytes < _GOMEMLIMIT_MIN_LIMIT_BYTES:
@@ -424,6 +430,14 @@ class XRayCore:
             else:
                 logger.error("Xray core exited unexpectedly with code %s", returncode)
 
+            import xray_hot_reload
+            aborted = xray_hot_reload.abort_active_api_calls()
+            if aborted:
+                logger.warning(
+                    "Aborted %d in-flight xray api call(s) after unexpected core exit",
+                    aborted,
+                )
+
             if self.config is None:
                 return
 
@@ -464,49 +478,81 @@ class XRayCore:
                     XRAY_AUTO_RESTART_MAX_ATTEMPTS,
                 )
                 if current_cancel.wait(timeout=delay):
+                    logger.info("Xray core auto-restart cancelled during backoff")
                     return
 
-                import xray_hot_reload
-                with xray_hot_reload.core_lock, xray_hot_reload.lifecycle_lock:
-                    if (current_cancel.is_set()
-                            or getattr(self, "_intentional_stop", False)
-                            or getattr(self, "restarting", False)
-                            or self.started
-                            or self.process is not expected_process
-                            or self.config is None):
+                lock_wait_started = time.monotonic()
+                lock_wait_interval = getattr(self, "_WATCHDOG_LOCK_WAIT_LOG_INTERVAL", 2.0)
+                logged_lock_wait = False
+                while not xray_hot_reload.core_lock.acquire(timeout=lock_wait_interval):
+                    if current_cancel.is_set() or getattr(self, "_intentional_stop", False):
+                        logger.info("Xray core auto-restart cancelled while waiting for core_lock")
                         return
-                    self.restarting = True
-                    ready = False
-                    try:
+                    if not logged_lock_wait:
+                        logger.warning(
+                            "Xray core auto-restart waiting for core_lock to be released..."
+                        )
+                        logged_lock_wait = True
+                    xray_hot_reload.abort_active_api_calls()
+
+                try:
+                    if logged_lock_wait:
+                        logger.info(
+                            "Xray core auto-restart acquired core_lock after %.1fs",
+                            time.monotonic() - lock_wait_started,
+                        )
+                    with xray_hot_reload.lifecycle_lock:
+                        skip_reason = None
+                        if current_cancel.is_set():
+                            skip_reason = "cancelled"
+                        elif getattr(self, "_intentional_stop", False):
+                            skip_reason = "intentional stop"
+                        elif getattr(self, "restarting", False):
+                            skip_reason = "restart already in progress"
+                        elif self.started:
+                            skip_reason = "core already running"
+                        elif self.process is not expected_process:
+                            skip_reason = "core process replaced"
+                        elif self.config is None:
+                            skip_reason = "config cleared"
+                        if skip_reason is not None:
+                            logger.info("Xray core auto-restart skipped: %s", skip_reason)
+                            return
+
+                        self.restarting = True
+                        ready = False
+                        try:
+                            _drain_log_thread(self)
+                            self.process = None
+                            self._started_at = None
+                            self.boot_id = None
+                            self._start_with_bind_retry(self.config)
+                            ready = wait_until_ready(self)
+                        except Exception as exc:
+                            logger.error("Xray core auto-restart failed: %s", exc)
+                        finally:
+                            self.restarting = False
+
+                        if ready and self.started:
+                            logger.warning("Xray core auto-restarted successfully")
+                            return
+
+                        if not ready:
+                            logger.error("Xray core auto-restart failed: process did not stay up")
+
+                        # Replacement died during startup/confirmation; its own
+                        # watchdog exited while `restarting` was True, so clean up
+                        # and keep retrying with our remaining attempt budget.
                         _drain_log_thread(self)
                         self.process = None
                         self._started_at = None
                         self.boot_id = None
-                        self._start_with_bind_retry(self.config)
-                        ready = wait_until_ready(self)
-                    except Exception as exc:
-                        logger.error("Xray core auto-restart failed: %s", exc)
-                    finally:
-                        self.restarting = False
-
-                    if ready and self.started:
-                        logger.warning("Xray core auto-restarted successfully")
-                        return
-
-                    if not ready:
-                        logger.error("Xray core auto-restart failed: process did not stay up")
-
-                    # Replacement died during startup/confirmation; its own
-                    # watchdog exited while `restarting` was True, so clean up
-                    # and keep retrying with our remaining attempt budget.
-                    _drain_log_thread(self)
-                    self.process = None
-                    self._started_at = None
-                    self.boot_id = None
-                    expected_process = None
-                    self._cancel_watchdog()
-                    current_cancel = threading.Event()
-                    self._watchdog_cancel = current_cancel
+                        expected_process = None
+                        self._cancel_watchdog()
+                        current_cancel = threading.Event()
+                        self._watchdog_cancel = current_cancel
+                finally:
+                    xray_hot_reload.core_lock.release()
 
         thread = threading.Thread(target=watch, daemon=True)
         thread.start()

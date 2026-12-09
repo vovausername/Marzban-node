@@ -40,12 +40,12 @@ def test_build_xray_env_inherits_parent_and_sets_auto_gomemlimit(monkeypatch):
     assert env["XRAY_LOCATION_ASSET"] == "/usr/local/share/xray"
     assert env["GOGC"] == "50"
     assert env["TZ"] == "UTC"
-    # 2 GiB - 20% (409.6 MiB) = 1638 MiB
-    assert env["GOMEMLIMIT"] == "1638MiB"
+    # 2 GiB - 25% (512 MiB) = 1536 MiB
+    assert env["GOMEMLIMIT"] == "1536MiB"
 
 
 def test_build_xray_env_respects_existing_gomemlimit_in_auto_mode(monkeypatch):
-    monkeypatch.setattr(xray, "_compute_auto_gomemlimit", lambda: "1638MiB")
+    monkeypatch.setattr(xray, "_compute_auto_gomemlimit", lambda: "1536MiB")
 
     env = xray.build_xray_env(
         "/assets",
@@ -56,7 +56,7 @@ def test_build_xray_env_respects_existing_gomemlimit_in_auto_mode(monkeypatch):
 
 
 def test_build_xray_env_explicit_value_and_off(monkeypatch):
-    monkeypatch.setattr(xray, "_compute_auto_gomemlimit", lambda: "1638MiB")
+    monkeypatch.setattr(xray, "_compute_auto_gomemlimit", lambda: "1536MiB")
 
     explicit = xray.build_xray_env("/assets", base_env={}, gomemlimit="768MiB")
     assert explicit["GOMEMLIMIT"] == "768MiB"
@@ -66,18 +66,18 @@ def test_build_xray_env_explicit_value_and_off(monkeypatch):
 
 
 def test_compute_auto_gomemlimit_uses_min_reserve_on_small_vps(monkeypatch):
-    # 512 MiB VPS: 20% is 102.4 MiB < 128 MiB minimum reserve -> 384 MiB
+    # 512 MiB VPS: 25% is 128 MiB < 192 MiB minimum reserve -> 320 MiB
     monkeypatch.setattr(xray, "_read_cgroup_memory_limit_bytes", lambda: None)
     monkeypatch.setattr(xray, "_read_memtotal_bytes", lambda: 512 * 1024 * 1024)
 
-    assert xray._compute_auto_gomemlimit() == "384MiB"
+    assert xray._compute_auto_gomemlimit() == "320MiB"
 
 
 def test_compute_auto_gomemlimit_skips_tiny_memory(monkeypatch):
     monkeypatch.setattr(xray, "_read_cgroup_memory_limit_bytes", lambda: 150 * 1024 * 1024)
     monkeypatch.setattr(xray, "_read_memtotal_bytes", lambda: 150 * 1024 * 1024)
 
-    # 150 - 128 = 22 MiB < 64 MiB floor -> None
+    # 150 - 192 < 64 MiB floor -> None
     assert xray._compute_auto_gomemlimit() is None
 
 
@@ -394,3 +394,171 @@ def test_ip_block_ensure_ready_passes_iptables_wait_flag(monkeypatch):
     assert len(iptables_calls) == 2
     for cmd in iptables_calls:
         assert cmd[1:3] == ["-w", ip_block._IPTABLES_LOCK_WAIT]
+
+
+# ---------------------------------------------------------------------------
+# 9. Watchdog vs in-flight `xray api` livelock prevention & OOM tuning
+# ---------------------------------------------------------------------------
+
+
+def test_watchdog_aborts_inflight_xray_api_holding_core_lock_and_restarts(monkeypatch, tmp_path):
+    """If Xray is OOM-killed while a request holds core_lock running a slow
+    `xray api` CLI subprocess, the watchdog must kill that subprocess
+    immediately so core_lock is released and Xray restarts promptly."""
+    core = _make_test_core(monkeypatch, tmp_path)
+    cfg = xray.XRayConfig({"inbounds": [], "outbounds": []}, peer_ip="127.0.0.1")
+
+    # Stub executable for `xray api` that would otherwise hang for 30 seconds.
+    api_stub = tmp_path / "hanging_xray_api.py"
+    api_stub.write_text(
+        f"#!{sys.executable}\n"
+        "import time\n"
+        "time.sleep(30)\n"
+    )
+    os.chmod(api_stub, 0o755)
+    monkeypatch.setattr(hot, "XRAY_EXECUTABLE_PATH", str(api_stub))
+
+    api_started = threading.Event()
+    api_error = []
+
+    def hold_core_lock_with_hanging_api():
+        with hot.core_lock:
+            api_started.set()
+            try:
+                hot._run_xray_api(["inbounduser", "-tag=x"], timeout=30)
+            except hot.HotReloadError as exc:
+                api_error.append(exc)
+
+    try:
+        core.start(cfg)
+        assert xray.wait_until_ready(core)
+        core.config = cfg
+        original_pid = core.process.pid
+
+        t = threading.Thread(target=hold_core_lock_with_hanging_api, daemon=True)
+        t.start()
+        assert api_started.wait(timeout=2.0)
+
+        # Wait until the hanging `xray api` subprocess is registered as active.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with hot._active_api_procs_lock:
+                if hot._active_api_procs:
+                    break
+            time.sleep(0.01)
+
+        # Simulate OOM-kill while `xray api` is holding core_lock.
+        core.process.send_signal(signal.SIGKILL)
+
+        t.join(timeout=3.0)
+        assert not t.is_alive(), "in-flight xray api call was not aborted on core exit"
+        assert api_error, "expected HotReloadError after aborting hanging xray api call"
+
+        # Watchdog must acquire core_lock and bring Xray back up quickly.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if core.started and not core.restarting and core.process.pid != original_pid:
+                break
+            time.sleep(0.02)
+
+        assert core.started
+        assert core.process.pid != original_pid
+    finally:
+        core.stop()
+
+
+def test_watchdog_logs_core_lock_wait_and_recovers(monkeypatch, tmp_path, caplog):
+    core = _make_test_core(monkeypatch, tmp_path)
+    core._WATCHDOG_LOCK_WAIT_LOG_INTERVAL = 0.05
+    cfg = xray.XRayConfig({"inbounds": [], "outbounds": []}, peer_ip="127.0.0.1")
+
+    try:
+        core.start(cfg)
+        assert xray.wait_until_ready(core)
+        core.config = cfg
+        original_pid = core.process.pid
+
+        with caplog.at_level("INFO"):
+            with hot.core_lock:
+                core.process.send_signal(signal.SIGKILL)
+                # Hold core_lock long enough for watchdog to log lock contention.
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if any("waiting for core_lock" in rec.message for rec in caplog.records):
+                        break
+                    time.sleep(0.02)
+
+            # Once core_lock is released, watchdog must recover Xray.
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if core.started and not core.restarting and core.process.pid != original_pid:
+                    break
+                time.sleep(0.02)
+
+        assert core.started
+        assert core.process.pid != original_pid
+        assert any("waiting for core_lock" in rec.message for rec in caplog.records)
+        assert any("acquired core_lock" in rec.message for rec in caplog.records)
+    finally:
+        core.stop()
+
+
+def test_build_api_env_sets_gomemlimit_and_respects_off(monkeypatch):
+    monkeypatch.setattr(xray, "_get_total_memory_bytes", lambda: 1024 * 1024 * 1024)
+    monkeypatch.setattr(hot, "XRAY_GOMEMLIMIT", "auto")
+
+    env = hot._build_api_env("/assets", base_env={"PATH": "/usr/bin"})
+    assert env["XRAY_LOCATION_ASSET"] == "/assets"
+    # 1 GiB / 8 = 128 MiB
+    assert env["GOMEMLIMIT"] == "128MiB"
+
+    # Existing GOMEMLIMIT in parent env is preserved
+    env_preset = hot._build_api_env(base_env={"GOMEMLIMIT": "96MiB"})
+    assert env_preset["GOMEMLIMIT"] == "96MiB"
+
+    # Explicit "off" disables GOMEMLIMIT injection
+    monkeypatch.setattr(hot, "XRAY_GOMEMLIMIT", "off")
+    env_off = hot._build_api_env(base_env={})
+    assert "GOMEMLIMIT" not in env_off
+
+
+def test_inbounduser_max_workers_scales_with_memory(monkeypatch):
+    monkeypatch.setattr(xray, "_get_total_memory_bytes", lambda: 512 * 1024 * 1024)
+    assert hot._inbounduser_max_workers(6) == 1
+
+    monkeypatch.setattr(xray, "_get_total_memory_bytes", lambda: 2 * 1024 * 1024 * 1024)
+    assert hot._inbounduser_max_workers(6) == 2
+
+    monkeypatch.setattr(xray, "_get_total_memory_bytes", lambda: 4 * 1024 * 1024 * 1024)
+    assert hot._inbounduser_max_workers(6) == 4
+
+
+def test_sync_routing_rejected_log_includes_reason(monkeypatch, caplog):
+    from fastapi.testclient import TestClient
+    import rest_service
+
+    service = rest_service.service
+    dead_core = type("DeadCore", (), {"started": False, "version": "26.11.9", "config": None})()
+    monkeypatch.setattr(service, "core", dead_core)
+    monkeypatch.setattr(service, "connected", False)
+    monkeypatch.setattr(service, "session_id", None)
+
+    client = TestClient(rest_service.app)
+    res = client.post("/connect")
+    assert res.status_code == 200
+    sid = res.json()["session_id"]
+
+    with caplog.at_level("WARNING"):
+        r = client.post("/sync-routing", json={
+            "session_id": sid,
+            "desired_hash": "a" * 64,
+            "base_hash": "b" * 64,
+        })
+
+    assert r.status_code == 409
+    assert any(
+        "Routing sync stage=check outcome=rejected" in rec.message
+        and "reason=Xray is not running" in rec.message
+        for rec in caplog.records
+    )
+

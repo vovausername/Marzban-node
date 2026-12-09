@@ -449,10 +449,11 @@ class Service(object):
                     result = routing_sync.check(self.core, desired_hash, base_hash,
                                                 observed_hash=observed_hash)
                 except (ValueError, xray_hot_reload.HotReloadError) as exc:
+                    reason = "xray_api_error" if isinstance(exc, xray_hot_reload.HotReloadError) else str(exc)
                     logger.warning(
-                        "Routing sync stage=%s outcome=%s lock_wait_ms=%.1f",
+                        "Routing sync stage=%s outcome=%s lock_wait_ms=%.1f reason=%s",
                         stage, "apply_failed" if isinstance(exc, xray_hot_reload.HotReloadError) else "rejected",
-                        lock_wait_ms,
+                        lock_wait_ms, reason,
                     )
                     detail = str(exc)
                     if allow_base_repair and isinstance(exc, routing_sync.BaseRoutingMismatch):
@@ -472,10 +473,11 @@ class Service(object):
                     result = routing_sync.sync(self.core, desired_hash, base_hash, routing,
                                                observed_hash=observed_hash)
                 except (ValueError, xray_hot_reload.HotReloadError) as exc:
+                    reason = "xray_api_error" if isinstance(exc, xray_hot_reload.HotReloadError) else str(exc)
                     logger.warning(
-                        "Routing sync stage=%s outcome=%s lock_wait_ms=%.1f",
+                        "Routing sync stage=%s outcome=%s lock_wait_ms=%.1f reason=%s",
                         stage, "apply_failed" if isinstance(exc, xray_hot_reload.HotReloadError) else "rejected",
-                        lock_wait_ms,
+                        lock_wait_ms, reason,
                     )
                     raise HTTPException(409, str(exc)) from exc
 

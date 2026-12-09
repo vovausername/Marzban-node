@@ -710,14 +710,23 @@ def test_run_xray_api_respects_deadline(monkeypatch):
     import time
     seen = {}
 
-    class R:
-        returncode, stdout, stderr = 0, "", ""
+    class FakeProc:
+        returncode = 0
 
-    def fake_run(cmd, **kw):
+        def poll(self):
+            return self.returncode
+
+        def communicate(self, input=None, timeout=None):
+            return "", ""
+
+        def kill(self):
+            pass
+
+    def fake_popen(cmd, **kw):
         seen["t"] = cmd[cmd.index("-timeout") + 1]
-        return R()
+        return FakeProc()
 
-    monkeypatch.setattr(hr.subprocess, "run", fake_run)
+    monkeypatch.setattr(hr.subprocess, "Popen", fake_popen)
     hr._deadline_state.deadline = time.monotonic() + 5
     try:
         hr._run_xray_api(["inbounduser", "-tag=x"], timeout=90)
