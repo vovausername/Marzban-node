@@ -26,7 +26,7 @@ import subprocess
 import threading
 import time
 
-from config import (INBOUNDS, XRAY_EXECUTABLE_PATH,
+from config import (INBOUNDS, XRAY_EXECUTABLE_PATH, XRAY_GOMEMLIMIT,
                     XRAY_HOT_ADD_TIMEOUT_SECONDS, XRAY_HOT_RELOAD_ENABLED,
                     XRAY_INBOUNDUSER_TIMEOUT_SECONDS,
                     XRAY_LOCAL_API_PORT)
@@ -221,12 +221,75 @@ _SYNC_PANEL_MIN_TIMEOUT = 180
 _SYNC_DEADLINE_MARGIN = 20
 _deadline_state = threading.local()
 
+_active_api_procs_lock = threading.Lock()
+_active_api_procs = set()
+_API_GOMEMLIMIT_MIN_BYTES = 64 * 1024 * 1024
+_API_GOMEMLIMIT_MAX_BYTES = 256 * 1024 * 1024
+_API_GOMEMLIMIT_FALLBACK = "128MiB"
+
 
 def _sync_deadline_budget(client_entries: int) -> int:
     return max(_SYNC_PANEL_MIN_TIMEOUT, 60 + client_entries // 400) - _SYNC_DEADLINE_MARGIN
 
 
+def _compute_api_gomemlimit() -> str:
+    import xray
+    total = xray._get_total_memory_bytes()
+    if not total:
+        return _API_GOMEMLIMIT_FALLBACK
+    limit_bytes = min(_API_GOMEMLIMIT_MAX_BYTES, max(_API_GOMEMLIMIT_MIN_BYTES, total // 8))
+    return f"{limit_bytes // (1024 * 1024)}MiB"
+
+
+def _build_api_env(assets_path: str = None, base_env: dict = None) -> dict:
+    env = dict(os.environ if base_env is None else base_env)
+    if assets_path:
+        env["XRAY_LOCATION_ASSET"] = assets_path
+    setting = (XRAY_GOMEMLIMIT or "").strip().lower()
+    if setting not in ("", "off", "none", "false", "0") and not env.get("GOMEMLIMIT", "").strip():
+        env["GOMEMLIMIT"] = _compute_api_gomemlimit()
+    return env
+
+
+def _inbounduser_max_workers(candidate_count: int) -> int:
+    import xray
+    total = xray._get_total_memory_bytes()
+    if total is not None:
+        if total <= 1024 * 1024 * 1024:
+            cap = 1
+        elif total <= 2 * 1024 * 1024 * 1024:
+            cap = 2
+        else:
+            cap = 4
+    else:
+        cap = 4
+    return min(cap, max(1, candidate_count))
+
+
+def abort_active_api_calls() -> int:
+    """Terminate all in-flight `xray api` CLI subprocesses immediately.
+
+    Called by the crash watchdog when Xray exits unexpectedly so any request
+    holding core_lock fails fast and releases the lock for auto-restart
+    instead of waiting up to 120s+ on a dead loopback gRPC port.
+    """
+    with _active_api_procs_lock:
+        procs = list(_active_api_procs)
+    killed = 0
+    for proc in procs:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                killed += 1
+        except OSError:
+            pass
+    return killed
+
+
 def _run_xray_api(args: list, payload: str = None, timeout: int = 3, assets_path: str = None) -> str:
+    core = getattr(_deadline_state, "core", None)
+    if core is not None and not core.started:
+        raise HotReloadError(f"xray api {args[0]} aborted: Xray core is not running")
     deadline = getattr(_deadline_state, "deadline", None)
     if deadline is not None:
         remaining = deadline - time.monotonic()
@@ -241,16 +304,61 @@ def _run_xray_api(args: list, payload: str = None, timeout: int = 3, assets_path
         "-timeout", str(timeout),
         *args[1:],
     ]
+    env = _build_api_env(assets_path)
     try:
-        result = subprocess.run(cmd, input=payload, capture_output=True,
-                                text=True, timeout=timeout + 12,
-                                **({"env": {**os.environ, "XRAY_LOCATION_ASSET": assets_path}} if assets_path else {}))
-    except subprocess.TimeoutExpired:
-        raise HotReloadError(f"xray api {args[0]} timed out")
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip()
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+    except OSError as exc:
+        raise HotReloadError(f"xray api {args[0]} failed to start: {exc}") from exc
+
+    def _cleanup_proc():
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+        for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    with _active_api_procs_lock:
+        _active_api_procs.add(proc)
+    try:
+        if core is not None and not core.started:
+            _cleanup_proc()
+            raise HotReloadError(f"xray api {args[0]} aborted: Xray core is not running")
+        try:
+            stdout, stderr = proc.communicate(input=payload, timeout=timeout + 12)
+        except subprocess.TimeoutExpired:
+            _cleanup_proc()
+            raise HotReloadError(f"xray api {args[0]} timed out")
+        except (OSError, ValueError) as exc:
+            _cleanup_proc()
+            if core is not None and not core.started:
+                raise HotReloadError(f"xray api {args[0]} aborted: Xray core exited") from exc
+            raise HotReloadError(f"xray api {args[0]} failed: {exc}") from exc
+    finally:
+        with _active_api_procs_lock:
+            _active_api_procs.discard(proc)
+    if proc.returncode != 0:
+        if core is not None and not core.started:
+            raise HotReloadError(f"xray api {args[0]} aborted: Xray core exited")
+        detail = (stderr or stdout or "").strip()
         raise HotReloadError(f"xray api {args[0]} failed: {detail}")
-    return result.stdout
+    return stdout
 
 
 def _record_added_entry(core, key: str, entry: dict) -> None:
@@ -554,12 +662,16 @@ _UNSET = object()
 def reconcile_users(core, desired_by_tag: dict, inbound_defs: dict = None,
                     allow_pending: bool = False, update_tracked: bool = True) -> dict:
     entries = sum(len(c) for c in desired_by_tag.values() if isinstance(c, list))
+    prev_deadline = getattr(_deadline_state, "deadline", None)
+    prev_core = getattr(_deadline_state, "core", None)
     _deadline_state.deadline = time.monotonic() + _sync_deadline_budget(entries)
+    _deadline_state.core = core
     try:
         return _reconcile_users(core, desired_by_tag, inbound_defs, allow_pending,
                                 update_tracked=update_tracked)
     finally:
-        _deadline_state.deadline = None
+        _deadline_state.deadline = prev_deadline
+        _deadline_state.core = prev_core
 
 
 def _reconcile_users(core, desired_by_tag: dict, inbound_defs: dict = None,
@@ -650,16 +762,20 @@ def _reconcile_users(core, desired_by_tag: dict, inbound_defs: dict = None,
             live_results.append((None, exc))
     elif len(candidates) > 1:
         parent_deadline = getattr(_deadline_state, "deadline", None)
+        parent_core = getattr(_deadline_state, "core", None)
 
         def _query_live(tag, expected_users):
             prev_deadline = getattr(_deadline_state, "deadline", None)
+            prev_core = getattr(_deadline_state, "core", None)
             _deadline_state.deadline = parent_deadline
+            _deadline_state.core = parent_core
             try:
                 return _list_live_users(tag, expected_users)
             finally:
                 _deadline_state.deadline = prev_deadline
+                _deadline_state.core = prev_core
 
-        with ThreadPoolExecutor(max_workers=min(4, max(1, len(candidates)))) as pool:
+        with ThreadPoolExecutor(max_workers=_inbounduser_max_workers(len(candidates))) as pool:
             futures = [
                 pool.submit(_query_live, tag, expected_users)
                 for tag, _inbound, _clients, _tracked_list, _desired, expected_users in candidates

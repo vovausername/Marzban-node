@@ -25,6 +25,7 @@ FROM python:$PYTHON_VERSION-slim
 # leading "v">; defaults to "dev" for local/manual builds.
 ARG VERSION=dev
 
+ENV PYTHONUNBUFFERED=1
 ENV PYTHON_LIB_PATH=/usr/local/lib/python${PYTHON_VERSION%.*}/site-packages
 WORKDIR /code
 

@@ -144,8 +144,8 @@ XRAY_START_POLL_INTERVAL = config("XRAY_START_POLL_INTERVAL", cast=float, defaul
 # Soft Go heap memory limit passed to the Xray process via GOMEMLIMIT so the
 # Go GC sheds memory proactively before the Linux OOM-killer terminates Xray.
 # - "auto" (default): inherit GOMEMLIMIT from the environment if already set,
-#   otherwise compute ~80% of container/host RAM (leaving at least 128 MiB for
-#   Python and OS buffers).
+#   otherwise compute ~75% of container/host RAM (leaving at least 192 MiB for
+#   Python, short-lived `xray api` CLI calls, and OS buffers).
 # - "off" / "none" / "false" / "0": disable automatic GOMEMLIMIT injection.
 # - Any Go memory size string (e.g. "512MiB", "2GiB"): pass directly to Xray.
 XRAY_GOMEMLIMIT = config("XRAY_GOMEMLIMIT", default="auto")
