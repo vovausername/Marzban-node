@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import time
 import zlib
 from typing import Union
@@ -283,6 +284,7 @@ class Service(object):
                 self.core.stop()
             except RuntimeError:
                 pass
+            self.core.config = None
 
             return self.response()
 
@@ -296,22 +298,29 @@ class Service(object):
               config: Union[str, dict] = Body(embed=True)):
         self.match_session_id(session_id)
 
-        try:
-            config = XRayConfig(config, self.client_ip)
-        except json.decoder.JSONDecodeError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "config": f'Failed to decode config: {exc}'
-                }
-            )
-
         with xray_hot_reload.core_lock, xray_hot_reload.lifecycle_lock:
+            self.match_session_id(session_id)
+            try:
+                config = XRayConfig(config, self.client_ip)
+            except json.decoder.JSONDecodeError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "config": f'Failed to decode config: {exc}'
+                    }
+                )
+
+            was_started = self.core.started
             try:
                 self.core.start(config)
                 ready = wait_until_ready(self.core)
             except Exception as exc:
                 logger.error(f"Failed to start core: {exc}")
+                if not was_started:
+                    try:
+                        self.core.stop()
+                    except Exception:
+                        pass
                 raise HTTPException(
                     status_code=503,
                     detail=str(exc)
@@ -320,6 +329,10 @@ class Service(object):
             if not ready:
                 with self.core.get_logs() as logs:
                     last_log = logs[-1] if logs else ''
+                try:
+                    self.core.stop()
+                except Exception:
+                    pass
                 raise HTTPException(
                     status_code=503,
                     detail=last_log
@@ -332,6 +345,7 @@ class Service(object):
         self.match_session_id(session_id)
 
         with xray_hot_reload.core_lock, xray_hot_reload.lifecycle_lock:
+            self.match_session_id(session_id)
             try:
                 self.core.stop()
             except RuntimeError:
@@ -344,21 +358,22 @@ class Service(object):
                 allow_pending: bool = Body(False, embed=True)):
         self.match_session_id(session_id)
 
-        try:
-            config = XRayConfig(config, self.client_ip)
-        except json.decoder.JSONDecodeError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "config": f'Failed to decode config: {exc}'
-                }
-            )
-
         # core_lock spans the hot-reload attempt, the fallback full
         # restart and the core.config update: overlapping requests
         # must not diff against a core.config another thread is still
         # bringing in sync with the live process.
         with xray_hot_reload.core_lock:
+            self.match_session_id(session_id)
+            try:
+                config = XRayConfig(config, self.client_ip)
+            except json.decoder.JSONDecodeError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "config": f'Failed to decode config: {exc}'
+                    }
+                )
+
             # Hot path: identical config -> no-op; only client lists
             # changed -> applied to the live core without dropping user
             # connections (core.config updated inside). Any other
@@ -368,7 +383,11 @@ class Service(object):
             # add (e.g. Hysteria), report the users that still need adding
             # as pending_users instead of giving up on the hot path — only
             # for a caller that asked, since it has to push them itself.
-            stats = xray_hot_reload.hot_reload(self.core, config, allow_pending=allow_pending)
+            try:
+                stats = xray_hot_reload.hot_reload(self.core, config, allow_pending=allow_pending)
+            except (ValueError, xray_hot_reload.HotReloadError) as exc:
+                logger.warning(f"Hot-reload routing sync failed on /restart: {exc}")
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             if stats is not None:
                 return self.response(hot_reloaded=True, **stats)
 
@@ -378,6 +397,10 @@ class Service(object):
                     ready = wait_until_ready(self.core)
                 except Exception as exc:
                     logger.error(f"Failed to restart core: {exc}")
+                    try:
+                        self.core.stop()
+                    except Exception:
+                        pass
                     raise HTTPException(
                         status_code=503,
                         detail=str(exc)
@@ -386,6 +409,10 @@ class Service(object):
                 if not ready:
                     with self.core.get_logs() as logs:
                         last_log = logs[-1] if logs else ''
+                    try:
+                        self.core.stop()
+                    except Exception:
+                        pass
                     raise HTTPException(
                         status_code=503,
                         detail=last_log
@@ -422,6 +449,7 @@ class Service(object):
         # loopback API, which must not be dialed mid-stop/restart while
         # another request is bringing the process down or back up.
         with xray_hot_reload.core_lock:
+            self.match_session_id(session_id)
             if not self.core.started:
                 raise HTTPException(status_code=503, detail="Xray has not been started")
             try:
@@ -495,6 +523,7 @@ class Service(object):
                 detail="Xray hot reload is disabled. Set XRAY_HOT_RELOAD_ENABLED=true to allow it.",
             )
         with xray_hot_reload.core_lock:
+            self.match_session_id(session_id)
             if not self.core.started:
                 raise HTTPException(status_code=503, detail="Xray has not been started")
             try:
@@ -511,6 +540,7 @@ class Service(object):
                 detail="Xray hot reload is disabled. Set XRAY_HOT_RELOAD_ENABLED=true to allow it.",
             )
         with xray_hot_reload.core_lock:
+            self.match_session_id(session_id)
             if not self.core.started:
                 raise HTTPException(status_code=503, detail="Xray has not been started")
             try:
@@ -527,6 +557,7 @@ class Service(object):
                 detail="Xray hot reload is disabled. Set XRAY_HOT_RELOAD_ENABLED=true to allow it.",
             )
         with xray_hot_reload.core_lock:
+            self.match_session_id(session_id)
             if not self.core.started:
                 raise HTTPException(status_code=503, detail="Xray has not been started")
             try:
@@ -574,6 +605,11 @@ class Service(object):
         # concurrent connect/disconnect/start/stop/restart touching the
         # same core.process.
         with xray_hot_reload.core_lock, xray_hot_reload.lifecycle_lock:
+            try:
+                self.match_session_id(session_id)
+            except HTTPException:
+                prepared.cleanup()
+                raise
             self._updating_xray = True
             try:
                 result = xray_updater.apply(prepared, self.core)
@@ -587,7 +623,12 @@ class Service(object):
                 self.core_version = self.core.version
                 self._updating_xray = False
             if isinstance(result, dict):
-                result = {**result, "xray_boot_id": getattr(self.core, "boot_id", None)}
+                result = {
+                    **result,
+                    "core_version": self.core_version,
+                    "features": self.features,
+                    "xray_boot_id": getattr(self.core, "boot_id", None),
+                }
             return result
 
     def check_for_update(self, session_id: UUID = Body(embed=True)):
@@ -629,22 +670,26 @@ class Service(object):
         interval = websocket.query_params.get('interval')
 
         try:
+            if not session_id:
+                raise ValueError("missing session_id")
             session_id = UUID(session_id)
             if session_id != self.session_id:
                 return await websocket.close(reason="Session ID mismatch.", code=4403)
 
-        except ValueError:
+        except (ValueError, TypeError):
             return await websocket.close(reason="session_id should be a valid UUID.", code=4400)
 
-        if interval:
+        if interval is not None and interval != '':
             try:
                 interval = float(interval)
 
             except ValueError:
                 return await websocket.close(reason="Invalid interval value.", code=4400)
 
-            if interval > 10:
+            if not math.isfinite(interval) or interval <= 0 or interval > 10:
                 return await websocket.close(reason="Interval must be more than 0 and at most 10 seconds.", code=4400)
+        else:
+            interval = None
 
         await websocket.accept()
 

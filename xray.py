@@ -5,6 +5,7 @@ import re
 import subprocess
 import threading
 import time
+import weakref
 from collections import deque
 from contextlib import contextmanager
 from typing import Union
@@ -222,7 +223,7 @@ class XRayConfig(dict):
             elif INBOUNDS and inbound.get('tag') not in INBOUNDS:
                 self['inbounds'].remove(inbound)
 
-        for rule in self.get('routing', {}).get("rules", []):
+        for rule in self.get('routing', {}).get("rules", []).copy():
             api_tag = self.get('api', {}).get('tag')
             if api_tag and rule.get('outboundTag') == api_tag:
                 self['routing']['rules'].remove(rule)
@@ -327,7 +328,8 @@ class XRayCore:
         if self._env.get("GOMEMLIMIT"):
             logger.info("Xray GOMEMLIMIT=%s", self._env["GOMEMLIMIT"])
 
-        atexit.register(lambda: self.stop() if self.started else None)
+        self_ref = weakref.ref(self)
+        atexit.register(lambda: (core := self_ref()) is not None and core.started and core.stop())
 
     @property
     def config(self):
@@ -657,10 +659,21 @@ class XRayCore:
     def stop(self):
         self._intentional_stop = True
         self._cancel_watchdog()
-        if not self.started:
+        process = self.process
+        was_started = self.started
+        if not was_started:
+            if process is not None:
+                _drain_log_thread(self)
+                if process.stdout is not None:
+                    try:
+                        process.stdout.close()
+                    except (OSError, ValueError):
+                        pass
+            self.process = None
+            self._started_at = None
+            self.boot_id = None
             return
 
-        process = self.process
         process.terminate()
         try:
             process.wait(timeout=10)
