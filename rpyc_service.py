@@ -148,16 +148,22 @@ class XrayService(rpyc.Service):
         # must not diff against a core.config another thread is still
         # bringing in sync with the live process.
         with xray_hot_reload.core_lock:
+            if self.core is None:
+                raise ProcessLookupError("Xray has not been started")
             # Hot path: identical config -> no-op; only client lists
             # changed -> applied to the live core without dropping user
             # connections (core.config updated inside). Any other
             # difference (or hot-path error) falls through to the full
             # restart below.
-            if self.core is not None and xray_hot_reload.try_hot_reload(self.core, config):
-                return
+            try:
+                if xray_hot_reload.try_hot_reload(self.core, config):
+                    return
+            except (ValueError, xray_hot_reload.HotReloadError) as exc:
+                raise RuntimeError(str(exc)) from exc
 
             self.core.restart(config)
             if not wait_until_ready(self.core):
+                self.core.stop()
                 raise RuntimeError("Xray failed to restart or didn't stay running")
             self.core.config = config
 
@@ -185,9 +191,9 @@ class XrayService(rpyc.Service):
             raise PermissionError(
                 "Xray hot reload is disabled. Set XRAY_HOT_RELOAD_ENABLED=true to allow it."
             )
-        if self.core is None:
-            raise ProcessLookupError("Xray has not been started")
         with xray_hot_reload.core_lock:
+            if self.core is None:
+                raise ProcessLookupError("Xray has not been started")
             try:
                 return xray_hot_reload.add_inbound(self.core, inbound)
             except xray_hot_reload.HotReloadError as exc:
@@ -199,9 +205,9 @@ class XrayService(rpyc.Service):
             raise PermissionError(
                 "Xray hot reload is disabled. Set XRAY_HOT_RELOAD_ENABLED=true to allow it."
             )
-        if self.core is None:
-            raise ProcessLookupError("Xray has not been started")
         with xray_hot_reload.core_lock:
+            if self.core is None:
+                raise ProcessLookupError("Xray has not been started")
             try:
                 return xray_hot_reload.add_outbound(self.core, outbound)
             except xray_hot_reload.HotReloadError as exc:
@@ -213,9 +219,9 @@ class XrayService(rpyc.Service):
             raise PermissionError(
                 "Xray hot reload is disabled. Set XRAY_HOT_RELOAD_ENABLED=true to allow it."
             )
-        if self.core is None:
-            raise ProcessLookupError("Xray has not been started")
         with xray_hot_reload.core_lock:
+            if self.core is None:
+                raise ProcessLookupError("Xray has not been started")
             try:
                 return xray_hot_reload.remove_inbound(self.core, tag)
             except xray_hot_reload.HotReloadError as exc:
@@ -227,9 +233,9 @@ class XrayService(rpyc.Service):
             raise PermissionError(
                 "Xray hot reload is disabled. Set XRAY_HOT_RELOAD_ENABLED=true to allow it."
             )
-        if self.core is None:
-            raise ProcessLookupError("Xray has not been started")
         with xray_hot_reload.core_lock:
+            if self.core is None:
+                raise ProcessLookupError("Xray has not been started")
             try:
                 return xray_hot_reload.remove_outbound(self.core, tag)
             except xray_hot_reload.HotReloadError as exc:

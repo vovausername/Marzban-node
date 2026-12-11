@@ -45,4 +45,4 @@ COPY --from=build /usr/local/share/xray /usr/local/share/xray
 COPY . /code
 RUN echo "${VERSION#v}" > /code/VERSION
 
-CMD ["bash", "-c", "python main.py"]
+CMD ["bash", "-c", "exec python main.py"]

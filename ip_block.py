@@ -14,6 +14,7 @@ import ipaddress
 import math
 import shutil
 import subprocess
+import threading
 
 from logger import logger
 
@@ -23,6 +24,7 @@ _CMD_TIMEOUT = 10
 _IPTABLES_LOCK_WAIT = "5"
 
 _initialized = {"v4": False, "v6": False}
+_init_lock = threading.Lock()
 
 
 class IpBlockError(Exception):
@@ -53,24 +55,25 @@ def _require_tools() -> None:
 
 def _ensure_ready(is_v6: bool) -> None:
     key = "v6" if is_v6 else "v4"
-    if _initialized[key]:
-        return
+    with _init_lock:
+        if _initialized[key]:
+            return
 
-    _require_tools()
+        _require_tools()
 
-    set_name = _IPSET_V6 if is_v6 else _IPSET_V4
-    family = "inet6" if is_v6 else "inet"
-    iptables_bin = "ip6tables" if is_v6 else "iptables"
+        set_name = _IPSET_V6 if is_v6 else _IPSET_V4
+        family = "inet6" if is_v6 else "inet"
+        iptables_bin = "ip6tables" if is_v6 else "iptables"
 
-    create = _run(["ipset", "create", set_name, "hash:ip", "family", family, "timeout", "0"])
-    if create.returncode != 0 and "already exists" not in create.stderr.lower():
-        raise IpBlockError(f"ipset create failed: {create.stderr.strip()}")
+        create = _run(["ipset", "create", set_name, "hash:ip", "family", family, "timeout", "0"])
+        if create.returncode != 0 and "already exists" not in create.stderr.lower():
+            raise IpBlockError(f"ipset create failed: {create.stderr.strip()}")
 
-    check = _run([iptables_bin, "-w", _IPTABLES_LOCK_WAIT, "-C", "INPUT", "-m", "set", "--match-set", set_name, "src", "-j", "DROP"])
-    if check.returncode != 0:
-        _run_checked([iptables_bin, "-w", _IPTABLES_LOCK_WAIT, "-I", "INPUT", "1", "-m", "set", "--match-set", set_name, "src", "-j", "DROP"])
+        check = _run([iptables_bin, "-w", _IPTABLES_LOCK_WAIT, "-C", "INPUT", "-m", "set", "--match-set", set_name, "src", "-j", "DROP"])
+        if check.returncode != 0:
+            _run_checked([iptables_bin, "-w", _IPTABLES_LOCK_WAIT, "-I", "INPUT", "1", "-m", "set", "--match-set", set_name, "src", "-j", "DROP"])
 
-    _initialized[key] = True
+        _initialized[key] = True
 
 
 def block_ip(ip: str, minutes: float) -> dict:
@@ -96,11 +99,23 @@ def block_ip(ip: str, minutes: float) -> dict:
         raise IpBlockError(f"{ip!r} is not a valid IP address")
 
     is_v6 = parsed.version == 6
+    key = "v6" if is_v6 else "v4"
     _ensure_ready(is_v6)
 
     set_name = _IPSET_V6 if is_v6 else _IPSET_V4
+    add_cmd = ["ipset", "add", set_name, str(parsed), "timeout", str(seconds), "-exist"]
     # -exist: refresh the timeout instead of erroring if already blocked.
-    _run_checked(["ipset", "add", set_name, str(parsed), "timeout", str(seconds), "-exist"])
+    try:
+        _run_checked(add_cmd)
+    except IpBlockError as exc:
+        msg = str(exc).lower()
+        if "does not exist" in msg or "doesn't exist" in msg:
+            with _init_lock:
+                _initialized[key] = False
+            _ensure_ready(is_v6)
+            _run_checked(add_cmd)
+        else:
+            raise
 
     logger.warning(f"Blocked {parsed} for {seconds}s")
     return {"ip": str(parsed), "minutes": minutes}

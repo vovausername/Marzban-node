@@ -14,12 +14,15 @@ recreated container is up.
 """
 import json
 import os
+import threading
 import time
 import uuid
 
 import version_check
 from config import NODE_UPDATE_SHARED_DIR
 from logger import logger
+
+_request_lock = threading.Lock()
 
 REQUEST_FILE = os.path.join(NODE_UPDATE_SHARED_DIR, "node-update-request.json")
 # The watcher renames the request to this the moment it starts working on
@@ -71,39 +74,45 @@ def request_update(force: bool = False) -> dict:
             "'sudo marzban-node install-updater' on the node's host first "
             "(see marzban-node.sh)."
         )
-    if update_pending():
-        raise NodeUpdateError("A node update is already pending or in progress.")
+    with _request_lock:
+        if update_pending():
+            raise NodeUpdateError("A node update is already pending or in progress.")
 
-    check = version_check.check_for_update()
-    if not force:
-        if check["error"]:
-            raise NodeUpdateError(
-                f"Could not verify that an update exists: {check['error']}. "
-                "Pass force=true to pull the latest published image anyway."
-            )
-        if not check["update_available"]:
-            raise NodeUpdateError(
-                f"Already on the latest version ({check['current_version']}). "
-                "Pass force=true to re-pull and recreate anyway."
-            )
+        check = version_check.check_for_update()
+        if not force:
+            if check["error"]:
+                raise NodeUpdateError(
+                    f"Could not verify that an update exists: {check['error']}. "
+                    "Pass force=true to pull the latest published image anyway."
+                )
+            if not check["update_available"]:
+                raise NodeUpdateError(
+                    f"Already on the latest version ({check['current_version']}). "
+                    "Pass force=true to re-pull and recreate anyway."
+                )
 
-    request = {
-        "request_id": str(uuid.uuid4()),
-        "requested_at": time.time(),
-        "current_version": version_check.CURRENT_VERSION,
-        # Informational only — the watcher always pulls the image tag the
-        # compose file pins (":latest" for script-managed installs).
-        "target_version": check["latest_version"],
-        "force": force,
-    }
+        request = {
+            "request_id": str(uuid.uuid4()),
+            "requested_at": time.time(),
+            "current_version": version_check.CURRENT_VERSION,
+            # Informational only — the watcher always pulls the image tag the
+            # compose file pins (":latest" for script-managed installs).
+            "target_version": check["latest_version"],
+            "force": force,
+        }
 
-    tmp_path = REQUEST_FILE + ".tmp"
-    try:
-        with open(tmp_path, "w") as f:
-            json.dump(request, f)
-        os.replace(tmp_path, REQUEST_FILE)
-    except OSError as exc:
-        raise NodeUpdateError(f"Failed to write update request: {exc}")
+        tmp_path = f"{REQUEST_FILE}.{request['request_id']}.tmp"
+        try:
+            with open(tmp_path, "w") as f:
+                json.dump(request, f)
+            os.replace(tmp_path, REQUEST_FILE)
+        except OSError as exc:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise NodeUpdateError(f"Failed to write update request: {exc}")
 
     logger.warning(
         f"Node update scheduled ({request['current_version']} -> "

@@ -63,16 +63,24 @@ class ReleaseNotFound(XrayUpdateError):
 def _release(repository: str, tag: str) -> dict:
     api = repository.replace("https://github.com/", "https://api.github.com/repos/", 1)
     try:
-        return json.loads(_fetch(f"{api}/releases/tags/{urllib.parse.quote(tag, safe='')}"))
+        raw = _fetch(f"{api}/releases/tags/{urllib.parse.quote(tag, safe='')}")
     except ReleaseNotFound:
         # Retain manual numeric-version input for official releases.
         if re.fullmatch(r"\d+(?:\.\d+)+", tag):
-            return json.loads(_fetch(f"{api}/releases/tags/v{tag}"))
-        raise
+            raw = _fetch(f"{api}/releases/tags/v{tag}")
+        else:
+            raise
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise XrayUpdateError(f"Invalid release metadata from GitHub API: {exc}") from exc
+    if not isinstance(data, dict):
+        raise XrayUpdateError("Invalid release metadata from GitHub API: expected JSON object")
+    return data
 
 
 def _release_asset(release: dict) -> tuple[str, bool, str]:
-    names = {asset["name"] for asset in release.get("assets", [])}
+    names = {asset["name"] for asset in release.get("assets", []) if isinstance(asset, dict) and "name" in asset}
     archive = _xray_asset_name()
     if archive in names and archive + ".dgst" in names:
         return archive, True, archive + ".dgst"
@@ -173,13 +181,19 @@ def fetch_and_verify(version: str, repository: str = "https://github.com/XTLS/Xr
     if not re.fullmatch(r"https://github\.com/[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*", repository):
         raise XrayUpdateError("Expected a GitHub repository URL: https://github.com/owner/repo")
     release = _release(repository, version)
-    tag = _validate_version(release["tag_name"])
+    raw_tag = release.get("tag_name")
+    if not isinstance(raw_tag, str):
+        raise XrayUpdateError("Release metadata is missing tag_name")
+    tag = _validate_version(raw_tag)
     asset_name, is_archive, checksum_name = _release_asset(release)
     base_url = f"{repository}/releases/download/{urllib.parse.quote(tag, safe='')}"
 
     logger.info(f"Downloading Xray {version} ({asset_name})...")
     asset_bytes = _fetch(f"{base_url}/{asset_name}")
-    dgst_text = _fetch(f"{base_url}/{checksum_name}").decode()
+    try:
+        dgst_text = _fetch(f"{base_url}/{checksum_name}").decode()
+    except UnicodeDecodeError as exc:
+        raise XrayUpdateError(f"Checksum file {checksum_name} is not valid UTF-8: {exc}") from exc
     _verify_checksum(asset_bytes, dgst_text, asset_name)
 
     # Stage the download in the SAME directory (and therefore filesystem)
@@ -202,8 +216,11 @@ def fetch_and_verify(version: str, repository: str = "https://github.com/XTLS/Xr
 
         binary_path = os.path.join(tmp_dir.name, "xray")
         if is_archive:
-            with zipfile.ZipFile(zip_path) as zf:
-                zf.extract("xray", tmp_dir.name)
+            try:
+                with zipfile.ZipFile(zip_path) as zf:
+                    zf.extract("xray", tmp_dir.name)
+            except (zipfile.BadZipFile, KeyError, OSError) as exc:
+                raise XrayUpdateError(f"Failed to extract xray binary from archive: {exc}") from exc
         else:
             os.replace(zip_path, binary_path)
         os.chmod(binary_path, os.stat(binary_path).st_mode | stat.S_IEXEC)
@@ -248,6 +265,34 @@ def _tail_logs(core, n: int = 20) -> str:
     except Exception:
         pass
     return ""
+
+
+def _start_core(core, config) -> None:
+    start_fn = getattr(core, "_start_with_bind_retry", None)
+    if callable(start_fn):
+        start_fn(config)
+    else:
+        core.start(config)
+
+
+def _rollback_restart(core, config, previous_version: str) -> None:
+    if config is None:
+        return
+    core.restarting = True
+    try:
+        try:
+            _start_core(core, config)
+            if not wait_until_ready(core):
+                core.stop()
+                logger.error(f"Rollback Xray {previous_version} also failed to stay running")
+        except Exception as exc:
+            logger.error(f"Rollback Xray {previous_version} failed to start: {exc}")
+            try:
+                core.stop()
+            except Exception:
+                pass
+    finally:
+        core.restarting = False
 
 
 def apply(prepared: PreparedUpdate, core) -> dict:
@@ -301,37 +346,58 @@ def apply(prepared: PreparedUpdate, core) -> dict:
         except OSError as exc:
             shutil.move(backup_path, XRAY_EXECUTABLE_PATH)
             if was_started:
-                core.start(config)
+                _rollback_restart(core, config, previous_version)
             raise XrayUpdateError(f"Failed to install new binary: {exc}")
     finally:
         prepared.cleanup()
 
-    core.version = core.get_version()
+    try:
+        core.version = core.get_version()
+    except Exception as exc:
+        logger.error(f"Failed to read version of new Xray {version}: {exc}; rolling back to {previous_version}")
+        shutil.move(backup_path, XRAY_EXECUTABLE_PATH)
+        try:
+            core.version = core.get_version()
+        except Exception:
+            core.version = previous_version
+        if was_started:
+            _rollback_restart(core, config, previous_version)
+        raise XrayUpdateError(
+            f"Failed to verify new Xray binary version, rolled back to {previous_version}: {exc}"
+        ) from exc
 
     if was_started:
         if config is None:
             logger.warning("Xray binary updated but no known config to restart with; core left stopped")
         else:
             started_ok = False
+            core.restarting = True
             try:
-                core.start(config)
-                started_ok = wait_until_ready(core)
-            except Exception as exc:
-                logger.error(f"New Xray {version} failed to start: {exc}")
+                try:
+                    _start_core(core, config)
+                    started_ok = wait_until_ready(core)
+                except Exception as exc:
+                    logger.error(f"New Xray {version} failed to start: {exc}")
+            finally:
+                core.restarting = False
 
             if not started_ok:
                 # Grab a snapshot of the new binary's own output before the
-                # rollback below starts the old binary and its log lines
+                # rollback below stops/restarts the old binary and its log lines
                 # start filling the same buffer.
                 crash_log = _tail_logs(core)
+                core.stop()
 
                 logger.error(
                     f"New Xray {version} failed to start or didn't stay running; "
                     f"rolling back to {previous_version}"
                 )
                 shutil.move(backup_path, XRAY_EXECUTABLE_PATH)
-                core.version = core.get_version()
-                core.start(config)
+                try:
+                    core.version = core.get_version()
+                except Exception:
+                    core.version = previous_version
+                _rollback_restart(core, config, previous_version)
                 detail = f"; last output:\n{crash_log}" if crash_log else ""
                 raise XrayUpdateError(
                     f"New version failed to start or stay running, rolled back to {previous_version}{detail}"
