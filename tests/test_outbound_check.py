@@ -101,6 +101,8 @@ def test_check_outbounds_batches_into_single_xray_process():
     cfg = captured_configs[0]
     assert len(cfg["inbounds"]) == 2
     assert all(ib["protocol"] == "http" and ib["listen"] == "127.0.0.1" for ib in cfg["inbounds"])
+    assert cfg["outbounds"][0] == {"tag": "__probe_direct__", "protocol": "freedom"}
+    assert [o["tag"] for o in cfg["outbounds"][1:]] == ["direct", "proxy-us"]
     assert cfg["routing"]["rules"] == [
         {"type": "field", "inboundTag": ["probe-in-0"], "outboundTag": "direct"},
         {"type": "field", "inboundTag": ["probe-in-1"], "outboundTag": "proxy-us"},
