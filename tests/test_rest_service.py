@@ -86,7 +86,7 @@ def test_base_reports_connected_started_and_version(client, svc):
         "connected": False, "started": False, "core_version": "test-version",
         "xray_boot_id": None,
         # No real Xray binary in tests, so "sync-users" is not advertised.
-        "features": ["keep-core", "ping-status", "gzip", "xray-repository", "json-config"],
+        "features": ["keep-core", "ping-status", "gzip", "xray-repository", "json-config", "check-outbounds"],
     }
 
 

@@ -16,6 +16,7 @@ from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 import ip_block
 import node_updater
+import outbound_check
 import routing_sync
 import system_stats
 import version_check
@@ -158,6 +159,7 @@ class Service(object):
         self.router.add_api_route("/update-node-status", self.update_node_status, methods=["POST"])
         self.router.add_api_route("/healthcheck", self.healthcheck, methods=["GET"])
         self.router.add_api_route("/system-stats", self.system_stats, methods=["POST"])
+        self.router.add_api_route("/check-outbounds", self.check_outbounds, methods=["POST"])
 
         self.router.add_websocket_route("/logs", self.logs)
 
@@ -173,7 +175,10 @@ class Service(object):
         version = getattr(self.core, "version", None)
         probe_fn = xray_hot_reload._cli_supports_user_ops
         cache_key = (version, XRAY_HOT_RELOAD_ENABLED, probe_fn)
-        features = ["keep-core", "ping-status", "gzip", "xray-repository", "json-config"]
+        features = [
+            "keep-core", "ping-status", "gzip", "xray-repository",
+            "json-config", "check-outbounds",
+        ]
         try:
             if XRAY_HOT_RELOAD_ENABLED and probe_fn(version):
                 features.append("sync-users")
@@ -664,6 +669,30 @@ class Service(object):
     def system_stats(self, session_id: UUID = Body(embed=True)):
         self.match_session_id(session_id)
         return system_stats.get_system_stats()
+
+    def check_outbounds(
+        self,
+        session_id: UUID = Body(embed=True),
+        outbounds: list = Body(embed=True),
+        target_tags: list = Body(embed=True),
+        check_url: str = Body(outbound_check.DEFAULT_CHECK_URL, embed=True),
+        timeout: float = Body(outbound_check.DEFAULT_TIMEOUT, embed=True),
+        dns: Union[dict, None] = Body(None, embed=True),
+    ):
+        self.match_session_id(session_id)
+        try:
+            results = outbound_check.check_outbounds(
+                outbounds=outbounds,
+                target_tags=target_tags,
+                check_url=check_url,
+                timeout=timeout,
+                dns=dns,
+                executable_path=self.core.executable_path if hasattr(self.core, "executable_path") else None,
+                assets_path=self.core.assets_path if hasattr(self.core, "assets_path") else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"results": results}
 
     async def logs(self, websocket: WebSocket):
         session_id = websocket.query_params.get('session_id')
