@@ -204,10 +204,25 @@ def _build_probe_config(
             "outboundTag": tag,
         })
 
+    existing_tags = {o.get("tag") for o in outbounds if isinstance(o, dict)}
+    direct_tag = "__probe_direct__"
+    while direct_tag in existing_tags:
+        direct_tag += "_"
+
+    # Keep a freedom outbound at index 0 (Xray's default outbound) so Xray's
+    # own internal DNS queries (e.g. targetStrategy: UseIPv4 or resolving an
+    # outbound's domain address) go direct instead of routing through the first
+    # probed outbound. Probe traffic from probe-in-* still explicitly routes to
+    # its target outboundTag via routing.rules.
+    probe_outbounds = [
+        {"tag": direct_tag, "protocol": "freedom"},
+        *copy.deepcopy(outbounds),
+    ]
+
     cfg = {
         "log": {"loglevel": "warning"},
         "inbounds": inbounds,
-        "outbounds": copy.deepcopy(outbounds),
+        "outbounds": probe_outbounds,
         "routing": {
             "domainStrategy": "AsIs",
             "rules": rules,
