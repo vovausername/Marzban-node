@@ -676,7 +676,7 @@ class Service(object):
         outbounds: list = Body(embed=True),
         target_tags: list = Body(embed=True),
         check_url: str = Body(outbound_check.DEFAULT_CHECK_URL, embed=True),
-        timeout: float = Body(outbound_check.DEFAULT_TIMEOUT, embed=True),
+        probe_timeout: float = Body(outbound_check.DEFAULT_TIMEOUT, embed=True),
         dns: Union[dict, None] = Body(None, embed=True),
     ):
         self.match_session_id(session_id)
@@ -685,7 +685,7 @@ class Service(object):
                 outbounds=outbounds,
                 target_tags=target_tags,
                 check_url=check_url,
-                timeout=timeout,
+                timeout=probe_timeout,
                 dns=dns,
                 executable_path=self.core.executable_path if hasattr(self.core, "executable_path") else None,
                 assets_path=self.core.assets_path if hasattr(self.core, "assets_path") else None,

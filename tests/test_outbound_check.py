@@ -189,11 +189,12 @@ def test_rest_endpoint_session_gating_and_success(monkeypatch):
             "outbounds": [{"tag": "direct", "protocol": "freedom"}],
             "target_tags": ["direct"],
             "check_url": "https://cp.cloudflare.com/generate_204",
-            "timeout": 5,
+            "probe_timeout": 5,
         })
     assert res.status_code == 200
     assert res.json() == {"results": expected}
     mock_fn.assert_called_once()
+    assert mock_fn.call_args.kwargs["timeout"] == 5
 
     # Invalid URL -> 400
     res_bad = client.post("/check-outbounds", json={
@@ -203,3 +204,36 @@ def test_rest_endpoint_session_gating_and_success(monkeypatch):
         "check_url": "ftp://invalid",
     })
     assert res_bad.status_code == 400
+
+
+def test_probe_never_bypasses_proxy_when_no_proxy_is_set(monkeypatch):
+    import http.server
+    import threading
+
+    class _OkHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+    target_port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    # Reserve a closed port to act as a dead proxy
+    dead_proxy_port = outbound_check._reserve_free_local_port()
+    outbound_check._release_local_ports([dead_proxy_port])
+
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setenv("NO_PROXY", "*")
+    try:
+        res = outbound_check._probe_via_http_proxy(
+            "broken", dead_proxy_port, f"http://127.0.0.1:{target_port}/", 2.0
+        )
+        assert res["status"] == "failed"
+    finally:
+        server.shutdown()
+        server.server_close()

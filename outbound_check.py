@@ -218,10 +218,24 @@ def _build_probe_config(
     return cfg
 
 
+class _ForceProxyHandler(urllib.request.ProxyHandler):
+    """ProxyHandler that never honors NO_PROXY/no_proxy environment exclusions."""
+
+    def proxy_open(self, req, proxy, type):
+        orig_type = req.type
+        proxy_type, _user, _password, hostport = urllib.request._parse_proxy(proxy)
+        if proxy_type is None:
+            proxy_type = orig_type
+        req.set_proxy(hostport, proxy_type)
+        if orig_type == proxy_type or orig_type == "https":
+            return None
+        return self.parent.open(req, timeout=req.timeout)
+
+
 def _probe_via_http_proxy(tag: str, port: int, check_url: str, timeout: float) -> dict:
     proxy_url = f"http://127.0.0.1:{port}"
     opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        _ForceProxyHandler({"http": proxy_url, "https": proxy_url})
     )
     req = urllib.request.Request(
         check_url,
