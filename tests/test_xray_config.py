@@ -329,3 +329,21 @@ def test_wait_until_ready_and_stop_drain_log_thread(monkeypatch):
     assert not core2._log_thread.is_alive()
     with core2.get_logs() as logs:
         assert "shutdown-line" in list(logs)
+
+
+def test_normalizes_loglevel_none_and_error_in_config_for_hot_reload_parity():
+    import xray_hot_reload
+
+    for key in ("logLevel", "loglevel"):
+        for level in ("none", "error", "ERROR"):
+            raw = {"log": {key: level}, "inbounds": [{"tag": "vless-in", "protocol": "vless", "port": 443}], "outbounds": []}
+            cfg1 = xray.XRayConfig(raw, peer_ip="203.0.113.5")
+            cfg2 = xray.XRayConfig(raw, peer_ip="203.0.113.5")
+            assert cfg1["log"][key] == "warning"
+            assert cfg2["log"][key] == "warning"
+            # Caller dict must not be mutated
+            assert raw["log"][key] == level
+            s1, _ = xray_hot_reload._strip_clients(cfg1)
+            s2, _ = xray_hot_reload._strip_clients(cfg2)
+            assert xray_hot_reload._same_structure(s1, s2)
+
