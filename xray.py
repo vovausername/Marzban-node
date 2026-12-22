@@ -294,8 +294,11 @@ class XRayConfig(dict):
             self["routing"] = {"rules": []}
             self["routing"]["rules"].insert(0, rule)
 
-        if isinstance(self.get("log"), dict) and self["log"].get("logLevel") in ("none", "error"):
-            self["log"]["logLevel"] = "warning"
+        log_cfg = self.get("log")
+        if isinstance(log_cfg, dict):
+            for k, v in list(log_cfg.items()):
+                if k.lower() == "loglevel" and isinstance(v, str) and v.lower() in ("none", "error"):
+                    log_cfg[k] = "warning"
 
 
 class XRayCore:
@@ -600,8 +603,16 @@ class XRayCore:
         self._cancel_watchdog()
 
         wire_config = config
-        if isinstance(config.get('log'), dict) and config['log'].get('logLevel') in ('none', 'error'):
-            wire_config = {**config, 'log': {**config['log'], 'logLevel': 'warning'}}
+        log_cfg = config.get('log')
+        if isinstance(log_cfg, dict):
+            normalized_log = None
+            for k, v in log_cfg.items():
+                if k.lower() == 'loglevel' and isinstance(v, str) and v.lower() in ('none', 'error'):
+                    if normalized_log is None:
+                        normalized_log = dict(log_cfg)
+                    normalized_log[k] = 'warning'
+            if normalized_log is not None:
+                wire_config = {**config, 'log': normalized_log}
         prepared_routing = None
         if XRAY_HOT_RELOAD_ENABLED and supports_routing_sync(self.version) and "routing" in wire_config:
             prepared_routing = prepare_routing(wire_config["routing"], self.assets_path)
