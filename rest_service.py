@@ -186,7 +186,7 @@ class Service(object):
             pass
         if XRAY_HOT_RELOAD_ENABLED and routing_sync.supported(version):
             features.extend(("sync-routing", "repair-routing-base"))
-        if IP_BLOCK_ENABLED and routing_sync.supported(version):
+        if XRAY_HOT_RELOAD_ENABLED and IP_BLOCK_ENABLED and routing_sync.supported(version):
             features.append("xray-ip-block")
         result = tuple(features)
         try:

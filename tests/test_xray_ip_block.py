@@ -85,3 +85,29 @@ def test_block_ip_with_mode_both_runs_ipset_and_xray():
         assert res["mode"] == "both"
         m_ipset.assert_called_once_with("203.0.113.10", 5)
         m_xray.assert_called_once_with(core, "203.0.113.10", 5)
+
+
+def test_reaper_retains_entry_on_transient_rmrules_failure():
+    core = _fake_core()
+    tag = "marzban-ipblock-203.0.113.10"
+    with ip_block._xray_blocks_lock:
+        ip_block._xray_blocks[tag] = {
+            "expires_at": time.monotonic() - 1,
+            "cidr": "203.0.113.10/32",
+            "outbound_tag": "blocked",
+            "boot_id": "boot-1",
+        }
+    with patch.object(xray_hot_reload, "_run_xray_api", side_effect=xray_hot_reload.HotReloadError("deadline exceeded")):
+        removed = ip_block._reap_expired_xray_blocks(core)
+        assert removed == 0
+        with ip_block._xray_blocks_lock:
+            assert tag in ip_block._xray_blocks
+
+
+def test_block_ip_xray_requires_hot_reload_enabled(monkeypatch):
+    import config as node_config
+    monkeypatch.setattr(node_config, "XRAY_HOT_RELOAD_ENABLED", False)
+    core = _fake_core()
+    with pytest.raises(ip_block.IpBlockError, match="XRAY_HOT_RELOAD_ENABLED"):
+        ip_block.block_ip_xray(core, "203.0.113.10", 5)
+

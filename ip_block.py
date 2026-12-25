@@ -230,24 +230,40 @@ def _reap_expired_xray_blocks(core=None) -> int:
     assets_path = getattr(target_core, "assets_path", None)
     removed = 0
     for tag in expired_tags:
-        # Re-check under lock in case the block was refreshed while we waited.
-        with _xray_blocks_lock:
-            info = _xray_blocks.get(tag)
-            if info is None or info["expires_at"] > time.monotonic():
+        with hot.core_lock:
+            current_boot_id = getattr(target_core, "boot_id", None)
+            with _xray_blocks_lock:
+                info = _xray_blocks.get(tag)
+                if info is None:
+                    continue
+                if current_boot_id is not None and info.get("boot_id") != current_boot_id:
+                    _xray_blocks.pop(tag, None)
+                    removed += 1
+                    continue
+                if info["expires_at"] > time.monotonic():
+                    continue
+
+            if not getattr(target_core, "started", False):
+                with _xray_blocks_lock:
+                    _xray_blocks.pop(tag, None)
+                removed += 1
                 continue
-        try:
-            with hot.core_lock:
-                if getattr(target_core, "started", False):
-                    hot._run_xray_api(["rmrules", tag], timeout=5, assets_path=assets_path)
-        except Exception as exc:
-            msg = str(exc).lower()
-            if "not found" not in msg and "not running" not in msg:
-                logger.debug("xray ip-block cleanup for %s failed: %s", tag, exc)
-        with _xray_blocks_lock:
-            info = _xray_blocks.get(tag)
-            if info is not None and info["expires_at"] <= time.monotonic():
-                _xray_blocks.pop(tag, None)
-        removed += 1
+
+            should_pop = False
+            try:
+                hot._run_xray_api(["rmrules", tag], timeout=5, assets_path=assets_path)
+                should_pop = True
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "not found" in msg or "not running" in msg:
+                    should_pop = True
+                else:
+                    logger.debug("xray ip-block cleanup for %s failed (will retry): %s", tag, exc)
+
+            if should_pop:
+                with _xray_blocks_lock:
+                    _xray_blocks.pop(tag, None)
+                removed += 1
     return removed
 
 
@@ -294,8 +310,12 @@ def block_ip_xray(core, ip: str, minutes: float) -> dict:
     """Temporarily block an IP inside Xray's live router (works behind HAProxy/PROXY protocol)."""
     parsed, seconds = _validate_ip_and_seconds(ip, minutes)
 
+    import config as node_config
     import routing_sync
     import xray_hot_reload as hot
+
+    if not getattr(node_config, "XRAY_HOT_RELOAD_ENABLED", False):
+        raise IpBlockError("Xray IP blocking requires XRAY_HOT_RELOAD_ENABLED=true")
 
     version = getattr(core, "version", None)
     if not routing_sync.supported(version):
