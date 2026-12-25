@@ -11,10 +11,12 @@ iptables rule) and have ipset + iptables installed; see Dockerfile /
 docker-compose.yml.
 """
 import ipaddress
+import json
 import math
 import shutil
 import subprocess
 import threading
+import time
 
 from logger import logger
 
@@ -22,9 +24,20 @@ _IPSET_V4 = "marzban-blocklist4"
 _IPSET_V6 = "marzban-blocklist6"
 _CMD_TIMEOUT = 10
 _IPTABLES_LOCK_WAIT = "5"
+_XRAY_RULE_PREFIX = "marzban-ipblock-"
+_XRAY_CLEANUP_INTERVAL = 5.0
+_VALID_MODES = ("ipset", "xray", "both")
 
 _initialized = {"v4": False, "v6": False}
 _init_lock = threading.Lock()
+
+# Xray-level temporary IP blocks (live in Xray's in-memory router until removed
+# by the background reaper or until Xray restarts).
+# Key: rule_tag -> {"expires_at": float (monotonic), "cidr": str, "outbound_tag": str, "boot_id": str | None}
+_xray_blocks: dict[str, dict] = {}
+_xray_blocks_lock = threading.Lock()
+_xray_reaper_started = False
+_xray_reaper_core = None
 
 
 class IpBlockError(Exception):
@@ -151,3 +164,202 @@ def list_blocked_ips() -> list:
             if in_members and line.strip():
                 entries.append(line.strip())
     return entries
+
+
+def _validate_ip_and_seconds(ip: str, minutes: float) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, int]:
+    if not math.isfinite(minutes):
+        raise IpBlockError("minutes must be a finite number")
+    seconds = round(minutes * 60)
+    if seconds <= 0:
+        raise IpBlockError("minutes must resolve to a positive number of seconds")
+    try:
+        parsed = ipaddress.ip_address(ip)
+    except ValueError:
+        raise IpBlockError(f"{ip!r} is not a valid IP address")
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        parsed = parsed.ipv4_mapped
+    return parsed, seconds
+
+
+def _find_blackhole_tag(core) -> str:
+    config = getattr(core, "config", None) or {}
+    for outbound in config.get("outbounds", []) or []:
+        if isinstance(outbound, dict) and outbound.get("protocol") == "blackhole":
+            tag = outbound.get("tag")
+            if isinstance(tag, str) and tag.strip():
+                return tag.strip()
+    raise IpBlockError("No blackhole outbound found in Xray config (required for Xray IP blocking)")
+
+
+def _xray_rule_dict(rule_tag: str, cidr: str, outbound_tag: str) -> dict:
+    return {
+        "type": "field",
+        "ruleTag": rule_tag,
+        "source": [cidr],
+        "outboundTag": outbound_tag,
+    }
+
+
+def _reap_expired_xray_blocks(core=None) -> int:
+    """Remove expired Xray IP-block rules from the live process."""
+    target_core = core if core is not None else _xray_reaper_core
+    if target_core is None:
+        return 0
+    now = time.monotonic()
+    current_boot_id = getattr(target_core, "boot_id", None)
+    expired_tags: list[str] = []
+    with _xray_blocks_lock:
+        for tag, info in list(_xray_blocks.items()):
+            # If Xray restarted, all in-memory dynamic rules are already gone.
+            if current_boot_id is not None and info.get("boot_id") != current_boot_id:
+                _xray_blocks.pop(tag, None)
+                continue
+            if info["expires_at"] <= now:
+                expired_tags.append(tag)
+
+    if not expired_tags:
+        return 0
+
+    if not getattr(target_core, "started", False):
+        with _xray_blocks_lock:
+            for tag in expired_tags:
+                _xray_blocks.pop(tag, None)
+        return len(expired_tags)
+
+    import xray_hot_reload as hot
+    assets_path = getattr(target_core, "assets_path", None)
+    removed = 0
+    for tag in expired_tags:
+        # Re-check under lock in case the block was refreshed while we waited.
+        with _xray_blocks_lock:
+            info = _xray_blocks.get(tag)
+            if info is None or info["expires_at"] > time.monotonic():
+                continue
+        try:
+            with hot.core_lock:
+                if getattr(target_core, "started", False):
+                    hot._run_xray_api(["rmrules", tag], timeout=5, assets_path=assets_path)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "not found" not in msg and "not running" not in msg:
+                logger.debug("xray ip-block cleanup for %s failed: %s", tag, exc)
+        with _xray_blocks_lock:
+            info = _xray_blocks.get(tag)
+            if info is not None and info["expires_at"] <= time.monotonic():
+                _xray_blocks.pop(tag, None)
+        removed += 1
+    return removed
+
+
+def _ensure_xray_reaper(core) -> None:
+    global _xray_reaper_started, _xray_reaper_core
+    with _xray_blocks_lock:
+        _xray_reaper_core = core
+        if _xray_reaper_started:
+            return
+        _xray_reaper_started = True
+
+    def _loop() -> None:
+        while True:
+            time.sleep(_XRAY_CLEANUP_INTERVAL)
+            try:
+                _reap_expired_xray_blocks()
+            except Exception as exc:
+                logger.debug("xray ip-block reaper error: %s", exc)
+
+    threading.Thread(target=_loop, name="xray-ip-block-reaper", daemon=True).start()
+
+
+def get_active_xray_block_rules(core) -> list[dict]:
+    """Return active Xray IP-block routing rules for the current Xray boot.
+
+    Called by ``routing_sync.sync()`` when replacing the full routing table so
+    active temporary IP blocks are preserved without mutating ``core.config``.
+    """
+    now = time.monotonic()
+    current_boot_id = getattr(core, "boot_id", None)
+    rules: list[dict] = []
+    with _xray_blocks_lock:
+        for tag, info in list(_xray_blocks.items()):
+            if current_boot_id is not None and info.get("boot_id") != current_boot_id:
+                _xray_blocks.pop(tag, None)
+                continue
+            if info["expires_at"] <= now:
+                continue
+            rules.append(_xray_rule_dict(tag, info["cidr"], info["outbound_tag"]))
+    return rules
+
+
+def block_ip_xray(core, ip: str, minutes: float) -> dict:
+    """Temporarily block an IP inside Xray's live router (works behind HAProxy/PROXY protocol)."""
+    parsed, seconds = _validate_ip_and_seconds(ip, minutes)
+
+    import routing_sync
+    import xray_hot_reload as hot
+
+    version = getattr(core, "version", None)
+    if not routing_sync.supported(version):
+        raise IpBlockError("Xray IP blocking requires Xray >= 26.9.9")
+
+    cidr = f"{parsed}/128" if parsed.version == 6 else f"{parsed}/32"
+    rule_tag = f"{_XRAY_RULE_PREFIX}{parsed}"
+    expires_at = time.monotonic() + seconds
+
+    with hot.core_lock:
+        if not getattr(core, "started", False):
+            raise IpBlockError("Xray is not running")
+        blackhole_tag = _find_blackhole_tag(core)
+        boot_id = getattr(core, "boot_id", None)
+
+        with _xray_blocks_lock:
+            existing = _xray_blocks.get(rule_tag)
+            already_active = (
+                existing is not None
+                and existing.get("boot_id") == boot_id
+                and existing["expires_at"] > time.monotonic()
+            )
+            if already_active:
+                existing["expires_at"] = max(existing["expires_at"], expires_at)
+
+        if not already_active:
+            rule = _xray_rule_dict(rule_tag, cidr, blackhole_tag)
+            payload = json.dumps({"routing": {"rules": [rule]}})
+            assets_path = getattr(core, "assets_path", None)
+            try:
+                hot._run_xray_api(
+                    ["adrules", "-append", "stdin:"],
+                    payload=payload,
+                    timeout=_CMD_TIMEOUT,
+                    assets_path=assets_path,
+                )
+            except hot.HotReloadError as exc:
+                if "duplicate ruletag" not in str(exc).lower():
+                    raise IpBlockError(f"Xray adrules failed: {exc}") from exc
+
+            with _xray_blocks_lock:
+                _xray_blocks[rule_tag] = {
+                    "expires_at": expires_at,
+                    "cidr": cidr,
+                    "outbound_tag": blackhole_tag,
+                    "boot_id": boot_id,
+                }
+
+    _ensure_xray_reaper(core)
+    logger.warning(f"Blocked {parsed} in Xray router for {seconds}s")
+    return {"ip": str(parsed), "minutes": minutes, "mode": "xray"}
+
+
+def block_ip_with_mode(core, ip: str, minutes: float, mode: str = "ipset") -> dict:
+    """Block an IP using ``ipset``, ``xray`` (router), or ``both``."""
+    normalized_mode = (mode or "ipset").strip().lower()
+    if normalized_mode not in _VALID_MODES:
+        raise IpBlockError(f"Unsupported IP block mode {mode!r}; expected one of {', '.join(_VALID_MODES)}")
+    if normalized_mode == "ipset":
+        return block_ip(ip, minutes)
+    if normalized_mode == "xray":
+        return block_ip_xray(core, ip, minutes)
+    # both: apply ipset + xray router rule
+    res_ipset = block_ip(ip, minutes)
+    block_ip_xray(core, ip, minutes)
+    return {**res_ipset, "mode": "both"}
+

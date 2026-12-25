@@ -1,0 +1,87 @@
+import json
+import time
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+import ip_block
+import xray_hot_reload
+
+
+@pytest.fixture(autouse=True)
+def _clean_xray_blocks():
+    with ip_block._xray_blocks_lock:
+        ip_block._xray_blocks.clear()
+    yield
+    with ip_block._xray_blocks_lock:
+        ip_block._xray_blocks.clear()
+
+
+def _fake_core(version="26.12.22", started=True, has_blackhole=True, boot_id="boot-1"):
+    outbounds = [{"protocol": "freedom", "tag": "direct"}]
+    if has_blackhole:
+        outbounds.append({"protocol": "blackhole", "tag": "blocked"})
+    return SimpleNamespace(
+        version=version,
+        started=started,
+        boot_id=boot_id,
+        assets_path="/tmp/assets",
+        config={"outbounds": outbounds},
+    )
+
+
+def test_block_ip_xray_requires_xray_26_9_9():
+    core = _fake_core(version="25.3.6")
+    with pytest.raises(ip_block.IpBlockError, match="26.9.9"):
+        ip_block.block_ip_xray(core, "203.0.113.10", 5)
+
+
+def test_block_ip_xray_requires_blackhole_outbound():
+    core = _fake_core(has_blackhole=False)
+    with pytest.raises(ip_block.IpBlockError, match="blackhole"):
+        ip_block.block_ip_xray(core, "203.0.113.10", 5)
+
+
+def test_block_ip_xray_adds_rule_refreshes_and_reaps():
+    core = _fake_core()
+    run_mock = MagicMock(return_value="ok")
+    with patch.object(xray_hot_reload, "_run_xray_api", run_mock), \
+            patch.object(ip_block, "_ensure_xray_reaper"):
+        res = ip_block.block_ip_xray(core, "::ffff:203.0.113.10", 5)
+        assert res == {"ip": "203.0.113.10", "minutes": 5, "mode": "xray"}
+        assert run_mock.call_count == 1
+        args = run_mock.call_args.args[0]
+        assert args == ["adrules", "-append", "stdin:"]
+        payload = json.loads(run_mock.call_args.kwargs["payload"])
+        rule = payload["routing"]["rules"][0]
+        assert rule["ruleTag"] == "marzban-ipblock-203.0.113.10"
+        assert rule["source"] == ["203.0.113.10/32"]
+        assert rule["outboundTag"] == "blocked"
+
+        # Second call while active extends TTL without calling adrules again
+        ip_block.block_ip_xray(core, "203.0.113.10", 10)
+        assert run_mock.call_count == 1
+
+        # Active rules exposed for routing_sync preservation
+        active = ip_block.get_active_xray_block_rules(core)
+        assert len(active) == 1
+        assert active[0]["ruleTag"] == "marzban-ipblock-203.0.113.10"
+
+        # Force expiry and reap
+        with ip_block._xray_blocks_lock:
+            ip_block._xray_blocks["marzban-ipblock-203.0.113.10"]["expires_at"] = time.monotonic() - 1
+        removed = ip_block._reap_expired_xray_blocks(core)
+        assert removed == 1
+        assert run_mock.call_args.args[0] == ["rmrules", "marzban-ipblock-203.0.113.10"]
+        assert ip_block.get_active_xray_block_rules(core) == []
+
+
+def test_block_ip_with_mode_both_runs_ipset_and_xray():
+    core = _fake_core()
+    with patch.object(ip_block, "block_ip", return_value={"ip": "203.0.113.10", "minutes": 5}) as m_ipset, \
+            patch.object(ip_block, "block_ip_xray", return_value={"ip": "203.0.113.10", "minutes": 5, "mode": "xray"}) as m_xray:
+        res = ip_block.block_ip_with_mode(core, "203.0.113.10", 5, mode="both")
+        assert res["mode"] == "both"
+        m_ipset.assert_called_once_with("203.0.113.10", 5)
+        m_xray.assert_called_once_with(core, "203.0.113.10", 5)
