@@ -114,7 +114,13 @@ def sync(core, desired_hash, base_hash, routing=None, *, observed_hash=None):
             raise ValueError("API routing rule is missing")
         new['rules'] = service + new['rules']
         assets_path = getattr(core, 'assets_path', None)
-        prepared_routing = prepare_routing(new, assets_path)
+        import ip_block
+        active_block_rules = ip_block.get_active_xray_block_rules(core)
+        if active_block_rules:
+            wire_routing = {**new, 'rules': service + active_block_rules + new['rules'][len(service):]}
+        else:
+            wire_routing = new
+        prepared_routing = prepare_routing(wire_routing, assets_path)
         payload = json.dumps({'routing': prepared_routing})
         timeout = 15
         started = time.monotonic()

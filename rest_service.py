@@ -174,7 +174,7 @@ class Service(object):
     def _refresh_features(self) -> tuple:
         version = getattr(self.core, "version", None)
         probe_fn = xray_hot_reload._cli_supports_user_ops
-        cache_key = (version, XRAY_HOT_RELOAD_ENABLED, probe_fn)
+        cache_key = (version, XRAY_HOT_RELOAD_ENABLED, IP_BLOCK_ENABLED, probe_fn)
         features = [
             "keep-core", "ping-status", "gzip", "xray-repository",
             "json-config", "check-outbounds",
@@ -186,6 +186,8 @@ class Service(object):
             pass
         if XRAY_HOT_RELOAD_ENABLED and routing_sync.supported(version):
             features.extend(("sync-routing", "repair-routing-base"))
+        if XRAY_HOT_RELOAD_ENABLED and IP_BLOCK_ENABLED and routing_sync.supported(version):
+            features.append("xray-ip-block")
         result = tuple(features)
         try:
             self._features_cache = (cache_key, result)
@@ -214,7 +216,7 @@ class Service(object):
 
         version = getattr(self.core, "version", None)
         probe_fn = xray_hot_reload._cli_supports_user_ops
-        cache_key = (version, XRAY_HOT_RELOAD_ENABLED, probe_fn)
+        cache_key = (version, XRAY_HOT_RELOAD_ENABLED, IP_BLOCK_ENABLED, probe_fn)
         if cached is not None and cached[0] == cache_key:
             return list(cached[1])
 
@@ -431,6 +433,7 @@ class Service(object):
         session_id: UUID = Body(embed=True),
         ip: str = Body(embed=True),
         minutes: float = Body(embed=True),
+        mode: str = Body("ipset", embed=True),
     ):
         self.match_session_id(session_id)
         if not IP_BLOCK_ENABLED:
@@ -439,7 +442,7 @@ class Service(object):
                 detail="IP blocking is disabled. Set IP_BLOCK_ENABLED=true to allow it.",
             )
         try:
-            return ip_block.block_ip(ip, minutes)
+            return ip_block.block_ip_with_mode(self.core, ip, minutes, mode=mode)
         except ip_block.IpBlockError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
