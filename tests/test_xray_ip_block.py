@@ -162,4 +162,33 @@ def test_block_ips_with_mode_both_calls_ipset_per_ip_and_single_xray_batch():
         m_xray.assert_called_once_with(core, ["203.0.113.10", "203.0.113.11"], 5)
 
 
+def test_reaper_batches_multiple_expired_tags_into_single_rmrules_call():
+    core = _fake_core()
+    past = time.monotonic() - 1
+    with ip_block._xray_blocks_lock:
+        ip_block._xray_blocks["marzban-ipblock-203.0.113.10"] = {
+            "expires_at": past,
+            "cidr": "203.0.113.10/32",
+            "outbound_tag": "blocked",
+            "boot_id": "boot-1",
+        }
+        ip_block._xray_blocks["marzban-ipblock-203.0.113.11"] = {
+            "expires_at": past,
+            "cidr": "203.0.113.11/32",
+            "outbound_tag": "blocked",
+            "boot_id": "boot-1",
+        }
+    run_mock = MagicMock(return_value="ok")
+    with patch.object(xray_hot_reload, "_run_xray_api", run_mock):
+        removed = ip_block._reap_expired_xray_blocks(core)
+        assert removed == 2
+        assert run_mock.call_count == 1
+        args = run_mock.call_args.args[0]
+        assert args[0] == "rmrules"
+        assert set(args[1:]) == {"marzban-ipblock-203.0.113.10", "marzban-ipblock-203.0.113.11"}
+        with ip_block._xray_blocks_lock:
+            assert ip_block._xray_blocks == {}
+
+
+
 
