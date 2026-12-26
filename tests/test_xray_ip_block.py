@@ -190,5 +190,30 @@ def test_reaper_batches_multiple_expired_tags_into_single_rmrules_call():
             assert ip_block._xray_blocks == {}
 
 
+def test_expired_block_dropped_by_full_sync_is_reinstalled():
+    core = _fake_core()
+    tag = "marzban-ipblock-203.0.113.10"
+    past = time.monotonic() - 1
+    with ip_block._xray_blocks_lock:
+        ip_block._xray_blocks[tag] = {
+            "expires_at": past,
+            "cidr": "203.0.113.10/32",
+            "outbound_tag": "BLOCK",
+            "boot_id": "boot-1",
+        }
+    # Simulate full-table routing_sync dropping expired entries
+    cutoff = time.monotonic()
+    assert ip_block.get_active_xray_block_rules(core, now=cutoff) == []
+    ip_block.drop_expired_xray_blocks(core, cutoff=cutoff)
+
+    run_mock = MagicMock(return_value="ok")
+    with patch.object(xray_hot_reload, "_run_xray_api", run_mock), \
+            patch.object(ip_block, "_ensure_xray_reaper"):
+        ip_block.block_ip_xray(core, "203.0.113.10", 5)
+        assert run_mock.call_count == 1
+        assert run_mock.call_args.args[0] == ["adrules", "-append", "stdin:"]
+
+
+
 
 

@@ -351,13 +351,13 @@ def _ensure_xray_reaper(core) -> None:
     threading.Thread(target=_loop, name="xray-ip-block-reaper", daemon=True).start()
 
 
-def get_active_xray_block_rules(core) -> list[dict]:
+def get_active_xray_block_rules(core, *, now: float | None = None) -> list[dict]:
     """Return active Xray IP-block routing rules for the current Xray boot.
 
     Called by ``routing_sync.sync()`` when replacing the full routing table so
     active temporary IP blocks are preserved without mutating ``core.config``.
     """
-    now = time.monotonic()
+    now_mono = time.monotonic() if now is None else now
     current_boot_id = getattr(core, "boot_id", None)
     rules: list[dict] = []
     with _xray_blocks_lock:
@@ -365,10 +365,19 @@ def get_active_xray_block_rules(core) -> list[dict]:
             if current_boot_id is not None and info.get("boot_id") != current_boot_id:
                 _xray_blocks.pop(tag, None)
                 continue
-            if info["expires_at"] <= now:
+            if info["expires_at"] <= now_mono:
                 continue
             rules.append(_xray_rule_dict(tag, info["cidr"], info["outbound_tag"]))
     return rules
+
+
+def drop_expired_xray_blocks(core, *, cutoff: float) -> None:
+    """Remove expired tracking entries after a full-table routing sync dropped them from Xray."""
+    current_boot_id = getattr(core, "boot_id", None)
+    with _xray_blocks_lock:
+        for tag, info in list(_xray_blocks.items()):
+            if (current_boot_id is not None and info.get("boot_id") != current_boot_id) or info["expires_at"] <= cutoff:
+                _xray_blocks.pop(tag, None)
 
 
 def block_ips_xray(core, ips: list[str], minutes: float) -> dict:
