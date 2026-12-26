@@ -116,7 +116,8 @@ def sync(core, desired_hash, base_hash, routing=None, *, observed_hash=None):
         assets_path = getattr(core, 'assets_path', None)
         prepared_routing = prepare_routing(new, assets_path)
         import ip_block
-        active_block_rules = ip_block.get_active_xray_block_rules(core)
+        sync_mono = time.monotonic()
+        active_block_rules = ip_block.get_active_xray_block_rules(core, now=sync_mono)
         if active_block_rules:
             prep_rules = list(prepared_routing.get('rules', []))
             wire_prepared = {
@@ -143,6 +144,7 @@ def sync(core, desired_hash, base_hash, routing=None, *, observed_hash=None):
         duration_ms = (time.monotonic() - started) * 1000
         # Commit tracked state ONLY after Xray accepts it, under the same lock
         # used by start/restart/update-xray and user reconciliation.
+        ip_block.drop_expired_xray_blocks(core, cutoff=sync_mono)
         core.config['routing'] = new
         try:
             core._routing_hash_cache = (new, desired_hash, base_hash)

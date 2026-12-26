@@ -61,16 +61,15 @@ def test_block_ip_xray_adds_rule_refreshes_and_reaps():
         assert res == {"ip": "203.0.113.10", "minutes": 5, "mode": "xray"}
         assert run_mock.call_count == 1
         args = run_mock.call_args.args[0]
-        assert args == ["adrules", "stdin:"]
+        assert args == ["adrules", "-append", "stdin:"]
         payload = json.loads(run_mock.call_args.kwargs["payload"])
         rules = payload["routing"]["rules"]
-        # API rule stays first, IP block rule comes right after API and before domain rules
-        assert rules[0]["outboundTag"] == "API"
-        assert rules[1]["ruleTag"] == "marzban-ipblock-203.0.113.10"
-        assert rules[1]["source"] == ["203.0.113.10/32"]
+        # Only the new IP-block rule is appended (no full routing table reload)
+        assert len(rules) == 1
+        assert rules[0]["ruleTag"] == "marzban-ipblock-203.0.113.10"
+        assert rules[0]["source"] == ["203.0.113.10/32"]
         # Prefers BLOCK over TORRENT even when TORRENT appears first
-        assert rules[1]["outboundTag"] == "BLOCK"
-        assert rules[2]["outboundTag"] == "direct"
+        assert rules[0]["outboundTag"] == "BLOCK"
 
         # Second call while active extends TTL without calling adrules again
         ip_block.block_ip_xray(core, "203.0.113.10", 10)
@@ -134,7 +133,7 @@ def test_block_ip_xray_does_not_create_dat_assets(tmp_path):
         ip_block.block_ip_xray(core, "203.0.113.10", 5)
         assert list(tmp_path.glob("marzban-routing-ip-*.dat")) == []
         payload = json.loads(run_mock.call_args.kwargs["payload"])
-        assert payload["routing"]["rules"][1]["source"] == ["203.0.113.10/32"]
+        assert payload["routing"]["rules"][0]["source"] == ["203.0.113.10/32"]
 
 
 def test_block_ips_xray_batches_into_single_adrules_call():
@@ -146,9 +145,10 @@ def test_block_ips_xray_batches_into_single_adrules_call():
         assert res["ips"] == ["203.0.113.10", "203.0.113.11"]
         assert res["mode"] == "xray"
         assert run_mock.call_count == 1
+        assert run_mock.call_args.args[0] == ["adrules", "-append", "stdin:"]
         payload = json.loads(run_mock.call_args.kwargs["payload"])
         tags = [r.get("ruleTag") for r in payload["routing"]["rules"]]
-        assert tags[1:3] == ["marzban-ipblock-203.0.113.10", "marzban-ipblock-203.0.113.11"]
+        assert tags == ["marzban-ipblock-203.0.113.10", "marzban-ipblock-203.0.113.11"]
         assert run_mock.call_args.kwargs["timeout"] == ip_block._XRAY_ADRULES_TIMEOUT
 
 
@@ -188,6 +188,31 @@ def test_reaper_batches_multiple_expired_tags_into_single_rmrules_call():
         assert set(args[1:]) == {"marzban-ipblock-203.0.113.10", "marzban-ipblock-203.0.113.11"}
         with ip_block._xray_blocks_lock:
             assert ip_block._xray_blocks == {}
+
+
+def test_expired_block_dropped_by_full_sync_is_reinstalled():
+    core = _fake_core()
+    tag = "marzban-ipblock-203.0.113.10"
+    past = time.monotonic() - 1
+    with ip_block._xray_blocks_lock:
+        ip_block._xray_blocks[tag] = {
+            "expires_at": past,
+            "cidr": "203.0.113.10/32",
+            "outbound_tag": "BLOCK",
+            "boot_id": "boot-1",
+        }
+    # Simulate full-table routing_sync dropping expired entries
+    cutoff = time.monotonic()
+    assert ip_block.get_active_xray_block_rules(core, now=cutoff) == []
+    ip_block.drop_expired_xray_blocks(core, cutoff=cutoff)
+
+    run_mock = MagicMock(return_value="ok")
+    with patch.object(xray_hot_reload, "_run_xray_api", run_mock), \
+            patch.object(ip_block, "_ensure_xray_reaper"):
+        ip_block.block_ip_xray(core, "203.0.113.10", 5)
+        assert run_mock.call_count == 1
+        assert run_mock.call_args.args[0] == ["adrules", "-append", "stdin:"]
+
 
 
 
