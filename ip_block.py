@@ -23,6 +23,7 @@ from logger import logger
 _IPSET_V4 = "marzban-blocklist4"
 _IPSET_V6 = "marzban-blocklist6"
 _CMD_TIMEOUT = 10
+_XRAY_ADRULES_TIMEOUT = 15
 _IPTABLES_LOCK_WAIT = "5"
 _XRAY_RULE_PREFIX = "marzban-ipblock-"
 _XRAY_CLEANUP_INTERVAL = 5.0
@@ -313,14 +314,28 @@ def get_active_xray_block_rules(core) -> list[dict]:
     return rules
 
 
-def block_ip_xray(core, ip: str, minutes: float) -> dict:
-    """Temporarily block an IP inside Xray's live router (works behind HAProxy/PROXY protocol).
+def block_ips_xray(core, ips: list[str], minutes: float) -> dict:
+    """Temporarily block a batch of IPs inside Xray's live router in a single adrules call.
 
     Places active ``marzban-ipblock-*`` rules at the top of the routing table
     (immediately after the internal ``API`` rule) so they take precedence over
     domain/geosite/user/squad routing rules, without mutating ``core.config``.
     """
-    parsed, seconds = _validate_ip_and_seconds(ip, minutes)
+    if not ips:
+        raise IpBlockError("ips list must not be empty")
+
+    validated: list[tuple[str, str, str]] = []  # (norm_ip, cidr, rule_tag)
+    seen_ips: set[str] = set()
+    seconds = 0
+    for raw_ip in ips:
+        parsed, seconds = _validate_ip_and_seconds(raw_ip, minutes)
+        norm_ip = str(parsed)
+        if norm_ip in seen_ips:
+            continue
+        seen_ips.add(norm_ip)
+        cidr = f"{norm_ip}/128" if parsed.version == 6 else f"{norm_ip}/32"
+        rule_tag = f"{_XRAY_RULE_PREFIX}{norm_ip}"
+        validated.append((norm_ip, cidr, rule_tag))
 
     import config as node_config
     from routing_assets import prepare_routing
@@ -334,8 +349,6 @@ def block_ip_xray(core, ip: str, minutes: float) -> dict:
     if not routing_sync.supported(version):
         raise IpBlockError("Xray IP blocking requires Xray >= 26.9.9")
 
-    cidr = f"{parsed}/128" if parsed.version == 6 else f"{parsed}/32"
-    rule_tag = f"{_XRAY_RULE_PREFIX}{parsed}"
     expires_at = time.monotonic() + seconds
 
     with hot.core_lock:
@@ -344,20 +357,26 @@ def block_ip_xray(core, ip: str, minutes: float) -> dict:
         blackhole_tag = _find_blackhole_tag(core)
         boot_id = getattr(core, "boot_id", None)
 
+        new_entries: list[tuple[str, str, str]] = []
+        now_mono = time.monotonic()
         with _xray_blocks_lock:
-            existing = _xray_blocks.get(rule_tag)
-            already_active = (
-                existing is not None
-                and existing.get("boot_id") == boot_id
-                and existing["expires_at"] > time.monotonic()
-            )
-            if already_active:
-                existing["expires_at"] = max(existing["expires_at"], expires_at)
+            for norm_ip, cidr, rule_tag in validated:
+                existing = _xray_blocks.get(rule_tag)
+                already_active = (
+                    existing is not None
+                    and existing.get("boot_id") == boot_id
+                    and existing["expires_at"] > now_mono
+                )
+                if already_active:
+                    existing["expires_at"] = max(existing["expires_at"], expires_at)
+                else:
+                    new_entries.append((norm_ip, cidr, rule_tag))
 
-        if not already_active:
-            new_rule = _xray_rule_dict(rule_tag, cidr, blackhole_tag)
-            active_rules = [r for r in get_active_xray_block_rules(core) if r.get("ruleTag") != rule_tag]
-            active_rules.append(new_rule)
+        if new_entries:
+            new_tags = {rule_tag for _, _, rule_tag in new_entries}
+            active_rules = [r for r in get_active_xray_block_rules(core) if r.get("ruleTag") not in new_tags]
+            for _, cidr, rule_tag in new_entries:
+                active_rules.append(_xray_rule_dict(rule_tag, cidr, blackhole_tag))
 
             current_routing = (getattr(core, "config", None) or {}).get("routing") or {}
             base_rules = list(current_routing.get("rules", []) or [])
@@ -376,23 +395,36 @@ def block_ip_xray(core, ip: str, minutes: float) -> dict:
                 hot._run_xray_api(
                     ["adrules", "stdin:"],
                     payload=payload,
-                    timeout=_CMD_TIMEOUT,
+                    timeout=_XRAY_ADRULES_TIMEOUT,
                     assets_path=assets_path,
                 )
             except hot.HotReloadError as exc:
                 raise IpBlockError(f"Xray adrules failed: {exc}") from exc
 
             with _xray_blocks_lock:
-                _xray_blocks[rule_tag] = {
-                    "expires_at": expires_at,
-                    "cidr": cidr,
-                    "outbound_tag": blackhole_tag,
-                    "boot_id": boot_id,
-                }
+                for _, cidr, rule_tag in new_entries:
+                    _xray_blocks[rule_tag] = {
+                        "expires_at": expires_at,
+                        "cidr": cidr,
+                        "outbound_tag": blackhole_tag,
+                        "boot_id": boot_id,
+                    }
 
     _ensure_xray_reaper(core)
-    logger.warning(f"Blocked {parsed} in Xray router for {seconds}s")
-    return {"ip": str(parsed), "minutes": minutes, "mode": "xray"}
+    normalized_ips = [norm_ip for norm_ip, _, _ in validated]
+    if len(normalized_ips) == 1:
+        logger.warning(f"Blocked {normalized_ips[0]} in Xray router for {seconds}s")
+    else:
+        logger.warning(
+            f"Blocked {len(normalized_ips)} IPs in Xray router for {seconds}s: {', '.join(normalized_ips)}"
+        )
+    return {"ips": normalized_ips, "minutes": minutes, "mode": "xray"}
+
+
+def block_ip_xray(core, ip: str, minutes: float) -> dict:
+    """Temporarily block a single IP inside Xray's live router."""
+    res = block_ips_xray(core, [ip], minutes)
+    return {"ip": res["ips"][0], "minutes": minutes, "mode": "xray"}
 
 
 def block_ip_with_mode(core, ip: str, minutes: float, mode: str = "ipset") -> dict:
@@ -408,4 +440,35 @@ def block_ip_with_mode(core, ip: str, minutes: float, mode: str = "ipset") -> di
     res_ipset = block_ip(ip, minutes)
     block_ip_xray(core, ip, minutes)
     return {**res_ipset, "mode": "both"}
+
+
+def block_ips_with_mode(core, ips: list[str], minutes: float, mode: str = "ipset") -> dict:
+    """Block a batch of IPs using ``ipset``, ``xray`` (router), or ``both``."""
+    normalized_mode = (mode or "ipset").strip().lower()
+    if normalized_mode not in _VALID_MODES:
+        raise IpBlockError(f"Unsupported IP block mode {mode!r}; expected one of {', '.join(_VALID_MODES)}")
+    if not ips:
+        raise IpBlockError("ips list must not be empty")
+
+    # Validate & deduplicate all IPs upfront before applying partial side effects.
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw_ip in ips:
+        parsed, _ = _validate_ip_and_seconds(raw_ip, minutes)
+        norm_ip = str(parsed)
+        if norm_ip not in seen:
+            seen.add(norm_ip)
+            deduped.append(norm_ip)
+
+    if normalized_mode == "ipset":
+        for norm_ip in deduped:
+            block_ip(norm_ip, minutes)
+        return {"ips": deduped, "minutes": minutes, "mode": "ipset"}
+    if normalized_mode == "xray":
+        return block_ips_xray(core, deduped, minutes)
+    # both: apply ipset for each IP, then a single Xray router reload for all IPs
+    for norm_ip in deduped:
+        block_ip(norm_ip, minutes)
+    block_ips_xray(core, deduped, minutes)
+    return {"ips": deduped, "minutes": minutes, "mode": "both"}
 
