@@ -147,6 +147,7 @@ class Service(object):
         self.router.add_api_route("/stop", self.stop, methods=["POST"])
         self.router.add_api_route("/restart", self.restart, methods=["POST"])
         self.router.add_api_route("/block-ip", self.block_ip, methods=["POST"])
+        self.router.add_api_route("/block-ips", self.block_ips, methods=["POST"])
         self.router.add_api_route("/add-inbound", self.add_inbound, methods=["POST"])
         self.router.add_api_route("/add-outbound", self.add_outbound, methods=["POST"])
         self.router.add_api_route("/remove-inbound", self.remove_inbound, methods=["POST"])
@@ -186,6 +187,8 @@ class Service(object):
             pass
         if XRAY_HOT_RELOAD_ENABLED and routing_sync.supported(version):
             features.extend(("sync-routing", "repair-routing-base"))
+        if IP_BLOCK_ENABLED:
+            features.append("block-ips")
         if XRAY_HOT_RELOAD_ENABLED and IP_BLOCK_ENABLED and routing_sync.supported(version):
             features.append("xray-ip-block")
         result = tuple(features)
@@ -443,6 +446,24 @@ class Service(object):
             )
         try:
             return ip_block.block_ip_with_mode(self.core, ip, minutes, mode=mode)
+        except ip_block.IpBlockError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    def block_ips(
+        self,
+        session_id: UUID = Body(embed=True),
+        ips: list[str] = Body(embed=True),
+        minutes: float = Body(embed=True),
+        mode: str = Body("ipset", embed=True),
+    ):
+        self.match_session_id(session_id)
+        if not IP_BLOCK_ENABLED:
+            raise HTTPException(
+                status_code=403,
+                detail="IP blocking is disabled. Set IP_BLOCK_ENABLED=true to allow it.",
+            )
+        try:
+            return ip_block.block_ips_with_mode(self.core, ips, minutes, mode=mode)
         except ip_block.IpBlockError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

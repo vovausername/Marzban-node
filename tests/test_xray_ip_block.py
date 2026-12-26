@@ -137,3 +137,29 @@ def test_block_ip_xray_does_not_create_dat_assets(tmp_path):
         assert payload["routing"]["rules"][1]["source"] == ["203.0.113.10/32"]
 
 
+def test_block_ips_xray_batches_into_single_adrules_call():
+    core = _fake_core()
+    run_mock = MagicMock(return_value="ok")
+    with patch.object(xray_hot_reload, "_run_xray_api", run_mock), \
+            patch.object(ip_block, "_ensure_xray_reaper"):
+        res = ip_block.block_ips_xray(core, ["203.0.113.10", "203.0.113.11", "203.0.113.10"], 5)
+        assert res["ips"] == ["203.0.113.10", "203.0.113.11"]
+        assert res["mode"] == "xray"
+        assert run_mock.call_count == 1
+        payload = json.loads(run_mock.call_args.kwargs["payload"])
+        tags = [r.get("ruleTag") for r in payload["routing"]["rules"]]
+        assert tags[1:3] == ["marzban-ipblock-203.0.113.10", "marzban-ipblock-203.0.113.11"]
+        assert run_mock.call_args.kwargs["timeout"] == ip_block._XRAY_ADRULES_TIMEOUT
+
+
+def test_block_ips_with_mode_both_calls_ipset_per_ip_and_single_xray_batch():
+    core = _fake_core()
+    with patch.object(ip_block, "block_ip") as m_ipset, \
+            patch.object(ip_block, "block_ips_xray") as m_xray:
+        res = ip_block.block_ips_with_mode(core, ["203.0.113.10", "203.0.113.11"], 5, mode="both")
+        assert res == {"ips": ["203.0.113.10", "203.0.113.11"], "minutes": 5, "mode": "both"}
+        assert m_ipset.call_count == 2
+        m_xray.assert_called_once_with(core, ["203.0.113.10", "203.0.113.11"], 5)
+
+
+
