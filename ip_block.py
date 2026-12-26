@@ -372,11 +372,11 @@ def get_active_xray_block_rules(core) -> list[dict]:
 
 
 def block_ips_xray(core, ips: list[str], minutes: float) -> dict:
-    """Temporarily block a batch of IPs inside Xray's live router in a single adrules call.
+    """Temporarily block a batch of IPs inside Xray's live router via ``adrules -append``.
 
-    Places active ``marzban-ipblock-*`` rules at the top of the routing table
-    (immediately after the internal ``API`` rule) so they take precedence over
-    domain/geosite/user/squad routing rules, without mutating ``core.config``.
+    Uses ``-append`` so Xray only compiles the tiny ``source`` IP rules (~10 ms)
+    instead of replacing the entire routing table and re-parsing ``geosite.dat``
+    / ``geoip.dat`` on every block, without mutating ``core.config``.
     """
     if not ips:
         raise IpBlockError("ips list must not be empty")
@@ -395,7 +395,6 @@ def block_ips_xray(core, ips: list[str], minutes: float) -> dict:
         validated.append((norm_ip, cidr, rule_tag))
 
     import config as node_config
-    from routing_assets import prepare_routing
     import routing_sync
     import xray_hot_reload as hot
 
@@ -415,42 +414,28 @@ def block_ips_xray(core, ips: list[str], minutes: float) -> dict:
         boot_id = getattr(core, "boot_id", None)
 
         new_entries: list[tuple[str, str, str]] = []
-        now_mono = time.monotonic()
         with _xray_blocks_lock:
             for norm_ip, cidr, rule_tag in validated:
                 existing = _xray_blocks.get(rule_tag)
-                already_active = (
-                    existing is not None
-                    and existing.get("boot_id") == boot_id
-                    and existing["expires_at"] > now_mono
-                )
-                if already_active:
+                # While we hold core_lock, any entry for the current boot_id is
+                # still present in Xray's live router (reaper also takes core_lock
+                # and rechecks expires_at before calling rmrules), so extending
+                # expires_at avoids appending a duplicate ruleTag.
+                if existing is not None and existing.get("boot_id") == boot_id:
                     existing["expires_at"] = max(existing["expires_at"], expires_at)
                 else:
                     new_entries.append((norm_ip, cidr, rule_tag))
 
         if new_entries:
-            new_tags = {rule_tag for _, _, rule_tag in new_entries}
-            active_rules = [r for r in get_active_xray_block_rules(core) if r.get("ruleTag") not in new_tags]
-            for _, cidr, rule_tag in new_entries:
-                active_rules.append(_xray_rule_dict(rule_tag, cidr, blackhole_tag))
-
-            current_routing = (getattr(core, "config", None) or {}).get("routing") or {}
-            base_rules = list(current_routing.get("rules", []) or [])
-            service = [r for r in base_rules if isinstance(r, dict) and r.get("outboundTag") == "API"]
-            rest = [r for r in base_rules if not (isinstance(r, dict) and r.get("outboundTag") == "API")]
-
+            new_rules = [
+                _xray_rule_dict(rule_tag, cidr, blackhole_tag)
+                for _, cidr, rule_tag in new_entries
+            ]
             assets_path = getattr(core, "assets_path", None)
-            prepared_base = prepare_routing({**current_routing, "rules": service + rest}, assets_path)
-            prepared_rules = list(prepared_base.get("rules", []))
-            prepared = {
-                **prepared_base,
-                "rules": prepared_rules[:len(service)] + active_rules + prepared_rules[len(service):],
-            }
-            payload = json.dumps({"routing": prepared})
+            payload = json.dumps({"routing": {"rules": new_rules}})
             try:
                 hot._run_xray_api(
-                    ["adrules", "stdin:"],
+                    ["adrules", "-append", "stdin:"],
                     payload=payload,
                     timeout=_XRAY_ADRULES_TIMEOUT,
                     assets_path=assets_path,
