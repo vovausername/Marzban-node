@@ -21,13 +21,22 @@ def _clean_xray_blocks():
 def _fake_core(version="26.12.22", started=True, has_blackhole=True, boot_id="boot-1"):
     outbounds = [{"protocol": "freedom", "tag": "direct"}]
     if has_blackhole:
-        outbounds.append({"protocol": "blackhole", "tag": "blocked"})
+        outbounds.append({"protocol": "blackhole", "tag": "TORRENT"})
+        outbounds.append({"protocol": "blackhole", "tag": "BLOCK"})
     return SimpleNamespace(
         version=version,
         started=started,
         boot_id=boot_id,
         assets_path="/tmp/assets",
-        config={"outbounds": outbounds},
+        config={
+            "outbounds": outbounds,
+            "routing": {
+                "rules": [
+                    {"type": "field", "inboundTag": ["API_INBOUND"], "outboundTag": "API"},
+                    {"type": "field", "domain": ["geosite:google"], "outboundTag": "direct"},
+                ]
+            },
+        },
     )
 
 
@@ -52,12 +61,16 @@ def test_block_ip_xray_adds_rule_refreshes_and_reaps():
         assert res == {"ip": "203.0.113.10", "minutes": 5, "mode": "xray"}
         assert run_mock.call_count == 1
         args = run_mock.call_args.args[0]
-        assert args == ["adrules", "-append", "stdin:"]
+        assert args == ["adrules", "stdin:"]
         payload = json.loads(run_mock.call_args.kwargs["payload"])
-        rule = payload["routing"]["rules"][0]
-        assert rule["ruleTag"] == "marzban-ipblock-203.0.113.10"
-        assert rule["source"] == ["203.0.113.10/32"]
-        assert rule["outboundTag"] == "blocked"
+        rules = payload["routing"]["rules"]
+        # API rule stays first, IP block rule comes right after API and before domain rules
+        assert rules[0]["outboundTag"] == "API"
+        assert rules[1]["ruleTag"] == "marzban-ipblock-203.0.113.10"
+        assert rules[1]["source"] == ["203.0.113.10/32"]
+        # Prefers BLOCK over TORRENT even when TORRENT appears first
+        assert rules[1]["outboundTag"] == "BLOCK"
+        assert rules[2]["outboundTag"] == "direct"
 
         # Second call while active extends TTL without calling adrules again
         ip_block.block_ip_xray(core, "203.0.113.10", 10)

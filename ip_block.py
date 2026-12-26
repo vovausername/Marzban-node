@@ -183,11 +183,18 @@ def _validate_ip_and_seconds(ip: str, minutes: float) -> tuple[ipaddress.IPv4Add
 
 def _find_blackhole_tag(core) -> str:
     config = getattr(core, "config", None) or {}
+    fallback = None
     for outbound in config.get("outbounds", []) or []:
         if isinstance(outbound, dict) and outbound.get("protocol") == "blackhole":
             tag = outbound.get("tag")
             if isinstance(tag, str) and tag.strip():
-                return tag.strip()
+                cleaned = tag.strip()
+                if cleaned.lower() in ("block", "blocked"):
+                    return cleaned
+                if fallback is None:
+                    fallback = cleaned
+    if fallback is not None:
+        return fallback
     raise IpBlockError("No blackhole outbound found in Xray config (required for Xray IP blocking)")
 
 
@@ -307,10 +314,16 @@ def get_active_xray_block_rules(core) -> list[dict]:
 
 
 def block_ip_xray(core, ip: str, minutes: float) -> dict:
-    """Temporarily block an IP inside Xray's live router (works behind HAProxy/PROXY protocol)."""
+    """Temporarily block an IP inside Xray's live router (works behind HAProxy/PROXY protocol).
+
+    Places active ``marzban-ipblock-*`` rules at the top of the routing table
+    (immediately after the internal ``API`` rule) so they take precedence over
+    domain/geosite/user/squad routing rules, without mutating ``core.config``.
+    """
     parsed, seconds = _validate_ip_and_seconds(ip, minutes)
 
     import config as node_config
+    from routing_assets import prepare_routing
     import routing_sync
     import xray_hot_reload as hot
 
@@ -342,19 +355,28 @@ def block_ip_xray(core, ip: str, minutes: float) -> dict:
                 existing["expires_at"] = max(existing["expires_at"], expires_at)
 
         if not already_active:
-            rule = _xray_rule_dict(rule_tag, cidr, blackhole_tag)
-            payload = json.dumps({"routing": {"rules": [rule]}})
+            new_rule = _xray_rule_dict(rule_tag, cidr, blackhole_tag)
+            active_rules = [r for r in get_active_xray_block_rules(core) if r.get("ruleTag") != rule_tag]
+            active_rules.append(new_rule)
+
+            current_routing = (getattr(core, "config", None) or {}).get("routing") or {}
+            base_rules = list(current_routing.get("rules", []) or [])
+            service = [r for r in base_rules if isinstance(r, dict) and r.get("outboundTag") == "API"]
+            rest = [r for r in base_rules if not (isinstance(r, dict) and r.get("outboundTag") == "API")]
+            wire_routing = {**current_routing, "rules": service + active_rules + rest}
+
             assets_path = getattr(core, "assets_path", None)
+            prepared = prepare_routing(wire_routing, assets_path)
+            payload = json.dumps({"routing": prepared})
             try:
                 hot._run_xray_api(
-                    ["adrules", "-append", "stdin:"],
+                    ["adrules", "stdin:"],
                     payload=payload,
                     timeout=_CMD_TIMEOUT,
                     assets_path=assets_path,
                 )
             except hot.HotReloadError as exc:
-                if "duplicate ruletag" not in str(exc).lower():
-                    raise IpBlockError(f"Xray adrules failed: {exc}") from exc
+                raise IpBlockError(f"Xray adrules failed: {exc}") from exc
 
             with _xray_blocks_lock:
                 _xray_blocks[rule_tag] = {
