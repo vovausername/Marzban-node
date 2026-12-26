@@ -124,3 +124,16 @@ def test_block_ip_xray_requires_hot_reload_enabled(monkeypatch):
     with pytest.raises(ip_block.IpBlockError, match="XRAY_HOT_RELOAD_ENABLED"):
         ip_block.block_ip_xray(core, "203.0.113.10", 5)
 
+
+def test_block_ip_xray_does_not_create_dat_assets(tmp_path):
+    core = _fake_core()
+    core.assets_path = str(tmp_path)
+    run_mock = MagicMock(return_value="ok")
+    with patch.object(xray_hot_reload, "_run_xray_api", run_mock), \
+            patch.object(ip_block, "_ensure_xray_reaper"):
+        ip_block.block_ip_xray(core, "203.0.113.10", 5)
+        assert list(tmp_path.glob("marzban-routing-ip-*.dat")) == []
+        payload = json.loads(run_mock.call_args.kwargs["payload"])
+        assert payload["routing"]["rules"][1]["source"] == ["203.0.113.10/32"]
+
+

@@ -363,10 +363,14 @@ def block_ip_xray(core, ip: str, minutes: float) -> dict:
             base_rules = list(current_routing.get("rules", []) or [])
             service = [r for r in base_rules if isinstance(r, dict) and r.get("outboundTag") == "API"]
             rest = [r for r in base_rules if not (isinstance(r, dict) and r.get("outboundTag") == "API")]
-            wire_routing = {**current_routing, "rules": service + active_rules + rest}
 
             assets_path = getattr(core, "assets_path", None)
-            prepared = prepare_routing(wire_routing, assets_path)
+            prepared_base = prepare_routing({**current_routing, "rules": service + rest}, assets_path)
+            prepared_rules = list(prepared_base.get("rules", []))
+            prepared = {
+                **prepared_base,
+                "rules": prepared_rules[:len(service)] + active_rules + prepared_rules[len(service):],
+            }
             payload = json.dumps({"routing": prepared})
             try:
                 hot._run_xray_api(
