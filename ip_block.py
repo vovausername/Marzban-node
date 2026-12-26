@@ -265,6 +265,7 @@ def _reap_expired_xray_blocks(core=None) -> int:
 
         # Remove all expired tags in a single xray api rmrules call when possible.
         batch_ok = False
+        need_per_tag_fallback = False
         try:
             hot._run_xray_api(
                 ["rmrules", *ready_tags],
@@ -276,34 +277,58 @@ def _reap_expired_xray_blocks(core=None) -> int:
             msg = str(exc).lower()
             if "not running" in msg:
                 batch_ok = True
-            elif len(ready_tags) == 1:
-                if "not found" in msg:
+            elif "not found" in msg:
+                if len(ready_tags) == 1:
                     batch_ok = True
                 else:
-                    logger.debug("xray ip-block cleanup for %s failed (will retry): %s", ready_tags[0], exc)
+                    need_per_tag_fallback = True
             else:
-                # Fall back to per-tag removal so one missing tag does not block others.
-                for tag in ready_tags:
-                    should_pop = False
-                    try:
-                        hot._run_xray_api(["rmrules", tag], timeout=5, assets_path=assets_path)
-                        should_pop = True
-                    except Exception as tag_exc:
-                        tmsg = str(tag_exc).lower()
-                        if "not found" in tmsg or "not running" in tmsg:
-                            should_pop = True
-                        else:
-                            logger.debug("xray ip-block cleanup for %s failed (will retry): %s", tag, tag_exc)
-                    if should_pop:
-                        with _xray_blocks_lock:
-                            _xray_blocks.pop(tag, None)
-                        removed += 1
+                # Transport/deadline error on an unresponsive Xray API: stop here
+                # and release core_lock immediately so restarts are never starved.
+                logger.debug("xray ip-block batch cleanup failed (will retry): %s", exc)
 
         if batch_ok:
             with _xray_blocks_lock:
                 for tag in ready_tags:
                     _xray_blocks.pop(tag, None)
             removed += len(ready_tags)
+
+    if need_per_tag_fallback:
+        for tag in ready_tags:
+            with hot.core_lock:
+                current_boot_id = getattr(target_core, "boot_id", None)
+                with _xray_blocks_lock:
+                    info = _xray_blocks.get(tag)
+                    if info is None:
+                        continue
+                    if current_boot_id is not None and info.get("boot_id") != current_boot_id:
+                        _xray_blocks.pop(tag, None)
+                        removed += 1
+                        continue
+                    if info["expires_at"] > time.monotonic():
+                        continue
+
+                if not getattr(target_core, "started", False):
+                    with _xray_blocks_lock:
+                        _xray_blocks.pop(tag, None)
+                    removed += 1
+                    continue
+
+                should_pop = False
+                try:
+                    hot._run_xray_api(["rmrules", tag], timeout=5, assets_path=assets_path)
+                    should_pop = True
+                except Exception as tag_exc:
+                    tmsg = str(tag_exc).lower()
+                    if "not found" in tmsg or "not running" in tmsg:
+                        should_pop = True
+                    else:
+                        logger.debug("xray ip-block cleanup for %s failed (will retry): %s", tag, tag_exc)
+                        break
+                if should_pop:
+                    with _xray_blocks_lock:
+                        _xray_blocks.pop(tag, None)
+                    removed += 1
     return removed
 
 
