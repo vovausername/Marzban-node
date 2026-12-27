@@ -491,6 +491,9 @@ def block_ips_xray(core, ips: list[str], minutes: float) -> dict:
                         except Exception as rm_exc:
                             if "not found" not in str(rm_exc).lower():
                                 logger.debug("xray ip-block duplicate cleanup for %s failed: %s", tag, rm_exc)
+                                _record_entries(uncertain=True)
+                                _ensure_xray_reaper(core)
+                                raise IpBlockError(f"Xray adrules duplicate cleanup failed: {rm_exc}") from rm_exc
                     try:
                         hot._run_xray_api(
                             ["adrules", "-append", "stdin:"],
