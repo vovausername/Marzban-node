@@ -23,7 +23,7 @@ from logger import logger
 _IPSET_V4 = "marzban-blocklist4"
 _IPSET_V6 = "marzban-blocklist6"
 _CMD_TIMEOUT = 10
-_XRAY_ADRULES_TIMEOUT = 20
+_XRAY_ADRULES_TIMEOUT = 25
 _IPTABLES_LOCK_WAIT = "5"
 _XRAY_RULE_PREFIX = "marzban-ipblock-"
 _XRAY_CLEANUP_INTERVAL = 5.0
@@ -34,9 +34,10 @@ _init_lock = threading.Lock()
 
 # Xray-level temporary IP blocks (live in Xray's in-memory router until removed
 # by the background reaper or until Xray restarts).
-# Key: rule_tag -> {"expires_at": float (monotonic), "cidr": str, "outbound_tag": str, "boot_id": str | None}
+# Key: rule_tag -> {"expires_at": float (monotonic), "cidrs": list[str], "outbound_tag": str, "boot_id": str | None}
 _xray_blocks: dict[str, dict] = {}
 _xray_blocks_lock = threading.Lock()
+_xray_batch_seq = 0
 _xray_reaper_started = False
 _xray_reaper_core = None
 
@@ -199,11 +200,12 @@ def _find_blackhole_tag(core) -> str:
     raise IpBlockError("No blackhole outbound found in Xray config (required for Xray IP blocking)")
 
 
-def _xray_rule_dict(rule_tag: str, cidr: str, outbound_tag: str) -> dict:
+def _xray_rule_dict(rule_tag: str, cidrs: list[str] | str, outbound_tag: str) -> dict:
+    source = [cidrs] if isinstance(cidrs, str) else list(cidrs)
     return {
         "type": "field",
         "ruleTag": rule_tag,
-        "source": [cidr],
+        "source": source,
         "outboundTag": outbound_tag,
     }
 
@@ -369,7 +371,9 @@ def get_active_xray_block_rules(core, *, now: float | None = None) -> list[dict]
                 continue
             if info.get("uncertain"):
                 continue
-            rules.append(_xray_rule_dict(tag, info["cidr"], info["outbound_tag"]))
+            cidrs = info.get("cidrs") or ([info["cidr"]] if "cidr" in info else [])
+            if cidrs:
+                rules.append(_xray_rule_dict(tag, cidrs, info["outbound_tag"]))
     return rules
 
 
@@ -385,14 +389,16 @@ def drop_expired_xray_blocks(core, *, cutoff: float) -> None:
 def block_ips_xray(core, ips: list[str], minutes: float) -> dict:
     """Temporarily block a batch of IPs inside Xray's live router via ``adrules -append``.
 
-    Uses ``-append`` so Xray only compiles the tiny ``source`` IP rules (~10 ms)
-    instead of replacing the entire routing table and re-parsing ``geosite.dat``
-    / ``geoip.dat`` on every block, without mutating ``core.config``.
+    Combines all newly blocked IPs in the batch into **one** Xray routing rule
+    with a unique ``marzban-ipblock-<seq>`` tag so Xray invokes
+    ``CreateFromCIDRs()`` (which triggers ``runtime.GC()``) only once per batch
+    and ``duplicate ruleTag`` collisions cannot occur.
     """
+    global _xray_batch_seq
     if not ips:
         raise IpBlockError("ips list must not be empty")
 
-    validated: list[tuple[str, str, str]] = []  # (norm_ip, cidr, rule_tag)
+    validated: list[tuple[str, str]] = []  # (norm_ip, cidr)
     seen_ips: set[str] = set()
     seconds = 0
     for raw_ip in ips:
@@ -402,8 +408,7 @@ def block_ips_xray(core, ips: list[str], minutes: float) -> dict:
             continue
         seen_ips.add(norm_ip)
         cidr = f"{norm_ip}/128" if parsed.version == 6 else f"{norm_ip}/32"
-        rule_tag = f"{_XRAY_RULE_PREFIX}{norm_ip}"
-        validated.append((norm_ip, cidr, rule_tag))
+        validated.append((norm_ip, cidr))
 
     import config as node_config
     import routing_sync
@@ -424,43 +429,54 @@ def block_ips_xray(core, ips: list[str], minutes: float) -> dict:
         blackhole_tag = _find_blackhole_tag(core)
         boot_id = getattr(core, "boot_id", None)
 
-        new_entries: list[tuple[str, str, str]] = []
+        uncovered_cidrs: list[str] = []
         with _xray_blocks_lock:
-            for norm_ip, cidr, rule_tag in validated:
-                existing = _xray_blocks.get(rule_tag)
-                # While we hold core_lock, any confirmed entry for the current boot_id is
-                # still present in Xray's live router (reaper also takes core_lock
-                # and rechecks expires_at before calling rmrules), so extending
-                # expires_at avoids appending a duplicate ruleTag.
-                if (
-                    existing is not None
-                    and existing.get("boot_id") == boot_id
-                    and not existing.get("uncertain")
-                ):
-                    existing["expires_at"] = max(existing["expires_at"], expires_at)
-                else:
-                    new_entries.append((norm_ip, cidr, rule_tag))
+            # Index CIDRs already covered by confirmed rules for this boot_id.
+            # Single-CIDR rules can be extended in place without an Xray call;
+            # multi-CIDR rules cover an IP if their expires_at is already >= ours.
+            covered_until: dict[str, float] = {}
+            single_cidr_entries: dict[str, dict] = {}
+            for info in _xray_blocks.values():
+                if info.get("boot_id") != boot_id or info.get("uncertain"):
+                    continue
+                entry_cidrs = info.get("cidrs") or ([info["cidr"]] if "cidr" in info else [])
+                if len(entry_cidrs) == 1:
+                    single_cidr_entries[entry_cidrs[0]] = info
+                for c in entry_cidrs:
+                    if info["expires_at"] > covered_until.get(c, 0.0):
+                        covered_until[c] = info["expires_at"]
 
-        if new_entries:
-            new_rules = [
-                _xray_rule_dict(rule_tag, cidr, blackhole_tag)
-                for _, cidr, rule_tag in new_entries
-            ]
+            for _, cidr in validated:
+                if covered_until.get(cidr, 0.0) >= expires_at:
+                    continue
+                single = single_cidr_entries.get(cidr)
+                if single is not None:
+                    single["expires_at"] = max(single["expires_at"], expires_at)
+                    continue
+                uncovered_cidrs.append(cidr)
+
+            if uncovered_cidrs:
+                _xray_batch_seq += 1
+                rule_tag = f"{_XRAY_RULE_PREFIX}{_xray_batch_seq}"
+            else:
+                rule_tag = None
+
+        if uncovered_cidrs and rule_tag is not None:
+            rule = _xray_rule_dict(rule_tag, uncovered_cidrs, blackhole_tag)
             assets_path = getattr(core, "assets_path", None)
-            payload = json.dumps({"routing": {"rules": new_rules}})
+            payload = json.dumps({"routing": {"rules": [rule]}})
 
-            def _record_entries(*, uncertain: bool = False) -> None:
+            def _record_batch(*, uncertain: bool = False) -> None:
+                entry: dict = {
+                    "expires_at": expires_at,
+                    "cidrs": list(uncovered_cidrs),
+                    "outbound_tag": blackhole_tag,
+                    "boot_id": boot_id,
+                }
+                if uncertain:
+                    entry["uncertain"] = True
                 with _xray_blocks_lock:
-                    for _, cidr, rule_tag in new_entries:
-                        entry = {
-                            "expires_at": expires_at,
-                            "cidr": cidr,
-                            "outbound_tag": blackhole_tag,
-                            "boot_id": boot_id,
-                        }
-                        if uncertain:
-                            entry["uncertain"] = True
-                        _xray_blocks[rule_tag] = entry
+                    _xray_blocks[rule_tag] = entry
 
             def _is_ambiguous_timeout(err: Exception) -> bool:
                 emsg = str(err).lower()
@@ -480,45 +496,15 @@ def block_ips_xray(core, ips: list[str], minutes: float) -> dict:
                     assets_path=assets_path,
                 )
             except hot.HotReloadError as exc:
-                msg = str(exc).lower()
-                if "duplicate ruletag" in msg:
-                    # Self-heal orphaned marzban-ipblock-* rules (e.g. left behind
-                    # after a prior DeadlineExceeded): remove any colliding tags
-                    # and retry the append once.
-                    for _, _, tag in new_entries:
-                        try:
-                            hot._run_xray_api(["rmrules", tag], timeout=5, assets_path=assets_path)
-                        except Exception as rm_exc:
-                            if "not found" not in str(rm_exc).lower():
-                                logger.debug("xray ip-block duplicate cleanup for %s failed: %s", tag, rm_exc)
-                                _record_entries(uncertain=True)
-                                _ensure_xray_reaper(core)
-                                raise IpBlockError(f"Xray adrules duplicate cleanup failed: {rm_exc}") from rm_exc
-                    try:
-                        hot._run_xray_api(
-                            ["adrules", "-append", "stdin:"],
-                            payload=payload,
-                            timeout=_XRAY_ADRULES_TIMEOUT,
-                            assets_path=assets_path,
-                        )
-                    except hot.HotReloadError as retry_exc:
-                        if _is_ambiguous_timeout(retry_exc):
-                            _record_entries(uncertain=True)
-                            _ensure_xray_reaper(core)
-                        raise IpBlockError(f"Xray adrules failed: {retry_exc}") from retry_exc
-                else:
-                    if _is_ambiguous_timeout(exc):
-                        # Xray may still finish applying the rule right after client
-                        # cancellation; track as uncertain so the reaper removes any
-                        # orphaned rule once the TTL expires.
-                        _record_entries(uncertain=True)
-                        _ensure_xray_reaper(core)
-                    raise IpBlockError(f"Xray adrules failed: {exc}") from exc
+                if _is_ambiguous_timeout(exc):
+                    _record_batch(uncertain=True)
+                    _ensure_xray_reaper(core)
+                raise IpBlockError(f"Xray adrules failed: {exc}") from exc
 
-            _record_entries(uncertain=False)
+            _record_batch(uncertain=False)
 
     _ensure_xray_reaper(core)
-    normalized_ips = [norm_ip for norm_ip, _, _ in validated]
+    normalized_ips = [norm_ip for norm_ip, _ in validated]
     if len(normalized_ips) == 1:
         logger.warning(f"Blocked {normalized_ips[0]} in Xray router for {seconds}s")
     else:
