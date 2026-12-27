@@ -214,6 +214,57 @@ def test_expired_block_dropped_by_full_sync_is_reinstalled():
         assert run_mock.call_args.args[0] == ["adrules", "-append", "stdin:"]
 
 
+def test_block_ips_xray_self_heals_duplicate_ruletag():
+    core = _fake_core()
+    calls = []
+
+    def _side_effect(args, **kwargs):
+        calls.append(args)
+        if args[0] == "adrules" and len(calls) == 1:
+            raise xray_hot_reload.HotReloadError("app/router: duplicate ruleTag marzban-ipblock-203.0.113.10")
+        if args == ["rmrules", "marzban-ipblock-203.0.113.11"]:
+            raise xray_hot_reload.HotReloadError("rule not found")
+        return "ok"
+
+    with patch.object(xray_hot_reload, "_run_xray_api", side_effect=_side_effect), \
+            patch.object(ip_block, "_ensure_xray_reaper"):
+        res = ip_block.block_ips_xray(core, ["203.0.113.10", "203.0.113.11"], 5)
+        assert res["ips"] == ["203.0.113.10", "203.0.113.11"]
+        assert calls[0] == ["adrules", "-append", "stdin:"]
+        assert ["rmrules", "marzban-ipblock-203.0.113.10"] in calls
+        assert ["rmrules", "marzban-ipblock-203.0.113.11"] in calls
+        assert calls[-1] == ["adrules", "-append", "stdin:"]
+        with ip_block._xray_blocks_lock:
+            assert not ip_block._xray_blocks["marzban-ipblock-203.0.113.10"].get("uncertain")
+
+
+def test_block_ips_xray_tracks_uncertain_on_deadline_exceeded_and_reaps():
+    core = _fake_core()
+    with patch.object(
+        xray_hot_reload,
+        "_run_xray_api",
+        side_effect=xray_hot_reload.HotReloadError("rpc error: code = DeadlineExceeded desc = context deadline exceeded"),
+    ), patch.object(ip_block, "_ensure_xray_reaper") as m_reaper:
+        with pytest.raises(ip_block.IpBlockError, match="DeadlineExceeded"):
+            ip_block.block_ip_xray(core, "203.0.113.10", 5)
+        m_reaper.assert_called_once_with(core)
+
+    # Tracked as uncertain so reaper will clean it up, but not exported to routing_sync
+    assert ip_block.get_active_xray_block_rules(core) == []
+    with ip_block._xray_blocks_lock:
+        assert ip_block._xray_blocks["marzban-ipblock-203.0.113.10"]["uncertain"] is True
+
+    # A retry before expiry still invokes adrules (does not treat uncertain as confirmed active)
+    run_mock = MagicMock(return_value="ok")
+    with patch.object(xray_hot_reload, "_run_xray_api", run_mock), \
+            patch.object(ip_block, "_ensure_xray_reaper"):
+        ip_block.block_ip_xray(core, "203.0.113.10", 5)
+        assert run_mock.call_count == 1
+        with ip_block._xray_blocks_lock:
+            assert not ip_block._xray_blocks["marzban-ipblock-203.0.113.10"].get("uncertain")
+
+
+
 
 
 
