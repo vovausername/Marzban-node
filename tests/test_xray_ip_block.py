@@ -166,13 +166,13 @@ def test_block_ips_xray_batches_into_single_adrules_call():
         assert payload2["routing"]["rules"][0]["source"] == ["203.0.113.12/32"]
 
 
-def test_block_ips_with_mode_both_calls_ipset_per_ip_and_single_xray_batch():
+def test_block_ips_with_mode_both_calls_ipset_batch_and_single_xray_batch():
     core = _fake_core()
-    with patch.object(ip_block, "block_ip") as m_ipset, \
+    with patch.object(ip_block, "_block_ips_ipset_batch") as m_ipset_batch, \
             patch.object(ip_block, "block_ips_xray") as m_xray:
         res = ip_block.block_ips_with_mode(core, ["203.0.113.10", "203.0.113.11"], 5, mode="both")
         assert res == {"ips": ["203.0.113.10", "203.0.113.11"], "minutes": 5, "mode": "both"}
-        assert m_ipset.call_count == 2
+        m_ipset_batch.assert_called_once()
         m_xray.assert_called_once_with(core, ["203.0.113.10", "203.0.113.11"], 5)
 
 

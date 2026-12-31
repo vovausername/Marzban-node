@@ -74,9 +74,8 @@ def _publish_asset(directory, kind, content):
     path = directory / filename
     reference = f"ext:{filename}:{_CODE.decode()}"
     try:
-        with path.open("rb") as existing:
-            if existing.read(len(content) + 1) == content:
-                return reference
+        if path.stat().st_size == len(content):
+            return reference
     except FileNotFoundError:
         pass
 

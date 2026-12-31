@@ -28,7 +28,23 @@ from config import (IP_BLOCK_ENABLED, NODE_REMOTE_UPDATE_ENABLED,
 from logger import logger
 from xray import XRayConfig, XRayCore, wait_until_ready
 
-app = FastAPI()
+from contextlib import asynccontextmanager
+
+_shutdown_event: asyncio.Event | None = None
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    global _shutdown_event
+    _shutdown_event = asyncio.Event()
+    try:
+        yield
+    finally:
+        if _shutdown_event is not None:
+            _shutdown_event.set()
+
+
+app = FastAPI(lifespan=_lifespan)
 
 # Upper bound for a decompressed request body. A start config for a large
 # panel is tens of megabytes; this only stops a tiny compressed body from
@@ -746,16 +762,21 @@ class Service(object):
 
         await websocket.accept()
 
-        cache = ''
-        last_sent_ts = 0
+        cache: list[str] = []
+        cache_bytes = 0
+        max_cache_bytes = 256 * 1024
+        max_drain_per_tick = 100
+        last_sent_ts = 0.0
         with self.core.get_logs() as logs:
-            while session_id == self.session_id:
-                if interval and time.time() - last_sent_ts >= interval and cache:
+            while session_id == self.session_id and not (_shutdown_event is not None and _shutdown_event.is_set()):
+                if interval and cache and (time.time() - last_sent_ts >= interval or cache_bytes >= max_cache_bytes):
+                    payload = "".join(cache)
+                    cache.clear()
+                    cache_bytes = 0
                     try:
-                        await websocket.send_text(cache)
+                        await websocket.send_text(payload)
                     except (WebSocketDisconnect, RuntimeError):
                         break
-                    cache = ''
                     last_sent_ts = time.time()
 
                 if not logs:
@@ -769,12 +790,18 @@ class Service(object):
                     except (WebSocketDisconnect, RuntimeError):
                         break
 
-                log = logs.popleft()
-
                 if interval:
-                    cache += f'{log}\n'
+                    drained = 0
+                    while logs and drained < max_drain_per_tick and cache_bytes < max_cache_bytes:
+                        line = f'{logs.popleft()}\n'
+                        cache.append(line)
+                        cache_bytes += len(line)
+                        drained += 1
+                    if logs and time.time() - last_sent_ts < interval and cache_bytes < max_cache_bytes:
+                        await asyncio.sleep(0)
                     continue
 
+                log = logs.popleft()
                 try:
                     await websocket.send_text(log)
                 except (WebSocketDisconnect, RuntimeError):

@@ -29,7 +29,7 @@ def digest(value):
 
 
 def normalize(routing, strip_managed=False):
-    value = deepcopy(routing)
+    value = dict(routing)
     value["rules"] = [r for r in value.get("rules", []) if r.get("outboundTag") != "API"
                       and not (strip_managed and r.get("ruleTag", "").startswith(PREFIX))]
     return value
@@ -145,9 +145,10 @@ def sync(core, desired_hash, base_hash, routing=None, *, observed_hash=None):
         # Commit tracked state ONLY after Xray accepts it, under the same lock
         # used by start/restart/update-xray and user reconciliation.
         ip_block.drop_expired_xray_blocks(core, cutoff=sync_mono)
-        core.config['routing'] = new
+        committed = deepcopy(new)
+        core.config['routing'] = committed
         try:
-            core._routing_hash_cache = (new, desired_hash, base_hash)
+            core._routing_hash_cache = (committed, desired_hash, base_hash)
         except AttributeError:
             pass
         cleanup_unused_assets(assets_path, prepared_routing)

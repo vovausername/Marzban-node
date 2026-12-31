@@ -1006,12 +1006,13 @@ def hot_reload(core, new_config: dict, allow_pending: bool = False):
             new_base = dict(new_stripped)
             old_routing = old_base.pop("routing", {})
             new_routing = new_base.pop("routing", {})
+            old_base_norm = routing_sync.normalize(old_routing, True)
             if (not routing_sync.supported(getattr(core, "version", None)) or
                     not _same_structure(old_base, new_base) or
-                    routing_sync.normalize(old_routing, True) != routing_sync.normalize(new_routing, True)):
+                    old_base_norm != routing_sync.normalize(new_routing, True)):
                 return None
             routing_sync.sync(core, routing_sync.digest(routing_sync.normalize(new_routing)),
-                              routing_sync.digest(routing_sync.normalize(old_routing, True)), new_routing)
+                              routing_sync.digest(old_base_norm), new_routing)
 
         if not _cli_supports_user_ops(getattr(core, "version", None)):
             if old_clients == new_clients:

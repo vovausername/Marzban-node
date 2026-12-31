@@ -49,6 +49,53 @@ def _read_net_dev() -> dict:
     return interfaces
 
 
+import threading
+
+_net_sample_lock = threading.Lock()
+_last_net_sample: tuple[float, dict] | None = None
+_NET_CACHE_MIN_AGE = 0.05
+_NET_CACHE_MAX_AGE = 60.0
+
+
+def _sample_network_rates(net_sample_interval: float) -> dict:
+    global _last_net_sample
+    now = time.monotonic()
+    current = _read_net_dev()
+    with _net_sample_lock:
+        prev = _last_net_sample
+        if prev is not None:
+            prev_ts, prev_dev = prev
+            age = now - prev_ts
+            if _NET_CACHE_MIN_AGE <= age <= _NET_CACHE_MAX_AGE:
+                _last_net_sample = (now, current)
+                elapsed = age
+                first = prev_dev
+                second = current
+            else:
+                prev = None
+
+    if prev is None:
+        first = current
+        started_at = now
+        time.sleep(net_sample_interval)
+        second = _read_net_dev()
+        finished_at = time.monotonic()
+        elapsed = max(finished_at - started_at, 1e-6)
+        with _net_sample_lock:
+            _last_net_sample = (finished_at, second)
+
+    network = {}
+    for name, (rx, tx) in second.items():
+        prev_rx, prev_tx = first.get(name, (rx, tx))
+        network[name] = {
+            "rx_bytes": rx,
+            "tx_bytes": tx,
+            "rx_bytes_per_sec": max(rx - prev_rx, 0) / elapsed,
+            "tx_bytes_per_sec": max(tx - prev_tx, 0) / elapsed,
+        }
+    return network
+
+
 def get_system_stats(net_sample_interval: float = 0.5) -> dict:
     source = read_source(XRAY_EXECUTABLE_PATH) or {}
     stats = {
@@ -88,24 +135,7 @@ def get_system_stats(net_sample_interval: float = 0.5) -> dict:
         logger.debug(f"uptime read failed: {exc}")
 
     try:
-        # Two samples a moment apart give current byte rates without
-        # needing a background sampler thread.
-        first = _read_net_dev()
-        started_at = time.monotonic()
-        time.sleep(net_sample_interval)
-        second = _read_net_dev()
-        elapsed = time.monotonic() - started_at
-
-        network = {}
-        for name, (rx, tx) in second.items():
-            prev_rx, prev_tx = first.get(name, (rx, tx))
-            network[name] = {
-                "rx_bytes": rx,
-                "tx_bytes": tx,
-                "rx_bytes_per_sec": max(rx - prev_rx, 0) / elapsed,
-                "tx_bytes_per_sec": max(tx - prev_tx, 0) / elapsed,
-            }
-        stats["network"] = network
+        stats["network"] = _sample_network_rates(net_sample_interval)
     except (OSError, ValueError, IndexError) as exc:
         logger.debug(f"net dev read failed: {exc}")
 
