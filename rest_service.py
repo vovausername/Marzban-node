@@ -36,12 +36,15 @@ _shutdown_event: asyncio.Event | None = None
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     global _shutdown_event
-    _shutdown_event = asyncio.Event()
+    event = asyncio.Event()
+    prev = _shutdown_event
+    _shutdown_event = event
     try:
         yield
     finally:
-        if _shutdown_event is not None:
-            _shutdown_event.set()
+        event.set()
+        if _shutdown_event is event:
+            _shutdown_event = prev
 
 
 app = FastAPI(lifespan=_lifespan)
@@ -762,13 +765,15 @@ class Service(object):
 
         await websocket.accept()
 
+        shutdown_event = _shutdown_event
         cache: list[str] = []
         cache_bytes = 0
         max_cache_bytes = 256 * 1024
         max_drain_per_tick = 100
         last_sent_ts = 0.0
+        client_disconnected = False
         with self.core.get_logs() as logs:
-            while session_id == self.session_id and not (_shutdown_event is not None and _shutdown_event.is_set()):
+            while session_id == self.session_id and not (shutdown_event is not None and shutdown_event.is_set()):
                 if interval and cache and (time.time() - last_sent_ts >= interval or cache_bytes >= max_cache_bytes):
                     payload = "".join(cache)
                     cache.clear()
@@ -776,6 +781,7 @@ class Service(object):
                     try:
                         await websocket.send_text(payload)
                     except (WebSocketDisconnect, RuntimeError):
+                        client_disconnected = True
                         break
                     last_sent_ts = time.time()
 
@@ -783,11 +789,13 @@ class Service(object):
                     try:
                         message = await asyncio.wait_for(websocket.receive(), timeout=0.2)
                         if message.get("type") == "websocket.disconnect":
+                            client_disconnected = True
                             break
                         continue
                     except asyncio.TimeoutError:
                         continue
                     except (WebSocketDisconnect, RuntimeError):
+                        client_disconnected = True
                         break
 
                 if interval:
@@ -805,7 +813,14 @@ class Service(object):
                 try:
                     await websocket.send_text(log)
                 except (WebSocketDisconnect, RuntimeError):
+                    client_disconnected = True
                     break
+
+        if not client_disconnected and cache:
+            try:
+                await websocket.send_text("".join(cache))
+            except (WebSocketDisconnect, RuntimeError):
+                pass
 
         if websocket.client_state != WebSocketState.DISCONNECTED and \
                 websocket.application_state != WebSocketState.DISCONNECTED:

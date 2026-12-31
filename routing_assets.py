@@ -70,11 +70,14 @@ def _ip_asset(values):
 
 
 def _publish_asset(directory, kind, content):
+    import stat
+
     filename = f"{_ASSET_PREFIX}{kind}-{hashlib.sha256(content).hexdigest()}{_ASSET_SUFFIX}"
     path = directory / filename
     reference = f"ext:{filename}:{_CODE.decode()}"
     try:
-        if path.stat().st_size == len(content):
+        st = path.stat()
+        if stat.S_ISREG(st.st_mode) and st.st_size == len(content):
             return reference
     except FileNotFoundError:
         pass
@@ -83,6 +86,8 @@ def _publish_asset(directory, kind, content):
         temp_path = Path(temporary.name)
         try:
             temporary.write(content)
+            temporary.flush()
+            os.fsync(temporary.fileno())
             temporary.close()
             os.replace(temp_path, path)
         finally:

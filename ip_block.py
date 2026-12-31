@@ -239,39 +239,42 @@ def _reap_expired_xray_blocks(core=None) -> int:
     import xray_hot_reload as hot
     assets_path = getattr(target_core, "assets_path", None)
     removed = 0
-    with hot.core_lock:
-        current_boot_id = getattr(target_core, "boot_id", None)
-        now_mono = time.monotonic()
-        ready_tags: list[str] = []
-        with _xray_blocks_lock:
-            for tag in expired_tags:
-                info = _xray_blocks.get(tag)
-                if info is None:
-                    continue
-                if current_boot_id is not None and info.get("boot_id") != current_boot_id:
-                    _xray_blocks.pop(tag, None)
-                    removed += 1
-                    continue
-                if info["expires_at"] > now_mono:
-                    continue
-                ready_tags.append(tag)
-
-        if not ready_tags:
-            return removed
-
-        if not getattr(target_core, "started", False):
+    # Remove expired tags in bounded xray api rmrules chunks, acquiring core_lock
+    # per chunk so lifecycle operations (start/restart/sync) can interleave.
+    _RMRULES_CHUNK_SIZE = 50
+    need_per_tag_fallback = False
+    fallback_tags: list[str] = []
+    for idx in range(0, len(expired_tags), _RMRULES_CHUNK_SIZE):
+        raw_chunk = expired_tags[idx:idx + _RMRULES_CHUNK_SIZE]
+        with hot.core_lock:
+            current_boot_id = getattr(target_core, "boot_id", None)
+            now_mono = time.monotonic()
+            chunk: list[str] = []
             with _xray_blocks_lock:
-                for tag in ready_tags:
-                    _xray_blocks.pop(tag, None)
-            return removed + len(ready_tags)
+                for tag in raw_chunk:
+                    info = _xray_blocks.get(tag)
+                    if info is None:
+                        continue
+                    if current_boot_id is not None and info.get("boot_id") != current_boot_id:
+                        _xray_blocks.pop(tag, None)
+                        removed += 1
+                        continue
+                    if info["expires_at"] > now_mono:
+                        continue
+                    chunk.append(tag)
 
-        # Remove expired tags in bounded xray api rmrules chunks.
-        _RMRULES_CHUNK_SIZE = 50
-        need_per_tag_fallback = False
-        fallback_tags: list[str] = []
-        for idx in range(0, len(ready_tags), _RMRULES_CHUNK_SIZE):
-            chunk = ready_tags[idx:idx + _RMRULES_CHUNK_SIZE]
+            if not chunk:
+                continue
+
+            if not getattr(target_core, "started", False):
+                with _xray_blocks_lock:
+                    for tag in expired_tags[idx:]:
+                        if _xray_blocks.pop(tag, None) is not None:
+                            removed += 1
+                return removed
+
             batch_ok = False
+            not_running = False
             try:
                 hot._run_xray_api(
                     ["rmrules", *chunk],
@@ -282,7 +285,7 @@ def _reap_expired_xray_blocks(core=None) -> int:
             except Exception as exc:
                 msg = str(exc).lower()
                 if "not running" in msg:
-                    batch_ok = True
+                    not_running = True
                 elif "not found" in msg:
                     if len(chunk) == 1:
                         batch_ok = True
@@ -294,6 +297,13 @@ def _reap_expired_xray_blocks(core=None) -> int:
                     # and release core_lock immediately so restarts are never starved.
                     logger.debug("xray ip-block batch cleanup failed (will retry): %s", exc)
                     break
+
+            if not_running:
+                with _xray_blocks_lock:
+                    for tag in expired_tags[idx:]:
+                        if _xray_blocks.pop(tag, None) is not None:
+                            removed += 1
+                break
 
             if batch_ok:
                 with _xray_blocks_lock:
@@ -550,7 +560,7 @@ def _block_ips_ipset_batch(parsed_ips: list, seconds: int) -> None:
         _ensure_ready(True)
 
     lines = [
-        f"add {_IPSET_V6 if p.version == 6 else _IPSET_V4} {p} timeout {seconds} -exist"
+        f"add {_IPSET_V6 if p.version == 6 else _IPSET_V4} {p} timeout {seconds}"
         for p in parsed_ips
     ]
     script = "\n".join(lines) + "\n"
@@ -558,16 +568,16 @@ def _block_ips_ipset_batch(parsed_ips: list, seconds: int) -> None:
     def _run_restore():
         try:
             result = subprocess.run(
-                ["ipset", "restore", "-!"],
+                ["ipset", "-!", "restore"],
                 input=script,
                 capture_output=True,
                 text=True,
                 timeout=_CMD_TIMEOUT,
             )
         except subprocess.TimeoutExpired:
-            raise IpBlockError(f"ipset restore -! timed out after {_CMD_TIMEOUT}s")
+            raise IpBlockError(f"ipset -! restore timed out after {_CMD_TIMEOUT}s")
         if result.returncode != 0:
-            raise IpBlockError(f"ipset restore -! failed: {result.stderr.strip()}")
+            raise IpBlockError(f"ipset -! restore failed: {result.stderr.strip()}")
 
     try:
         _run_restore()

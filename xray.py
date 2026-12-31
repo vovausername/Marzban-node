@@ -355,10 +355,11 @@ class XRayCore:
         stdout = process.stdout if process is not None else None
         if stdout is None or not hasattr(stdout, "readline"):
             return None
+        self._log_process = process
 
         def capture_and_debug_log():
             try:
-                while stdout is not None and self.process is process:
+                while stdout is not None and self._log_process is process:
                     try:
                         output = stdout.readline()
                     except (OSError, ValueError):
@@ -372,7 +373,7 @@ class XRayCore:
                             buf.append(output)
                         logger.debug(output)
 
-                    elif not self.process or process.poll() is not None:
+                    elif self._log_process is not process or process.poll() is not None:
                         break
             finally:
                 if stdout is not None:
@@ -383,7 +384,7 @@ class XRayCore:
 
         def capture_only():
             try:
-                while stdout is not None and self.process is process:
+                while stdout is not None and self._log_process is process:
                     try:
                         output = stdout.readline()
                     except (OSError, ValueError):
@@ -396,7 +397,7 @@ class XRayCore:
                         for buf in buffers:
                             buf.append(output)
 
-                    elif not self.process or process.poll() is not None:
+                    elif self._log_process is not process or process.poll() is not None:
                         break
             finally:
                 if stdout is not None:
@@ -642,13 +643,15 @@ class XRayCore:
         )
         # Start draining stdout before writing the config to stdin so Xray
         # cannot deadlock on a full OS pipe buffer while parsing large configs.
-        self.process = process
+        # Keep self.process unset until stdin succeeds so lockless readers
+        # never observe core.started == True with missing boot_id/config.
         self._log_thread = self.__capture_process_logs(process)
         try:
             process.stdin.write(payload)
             process.stdin.flush()
             process.stdin.close()
         except Exception:
+            self._log_process = None
             if process.stdin is not None:
                 try:
                     process.stdin.close()
@@ -664,15 +667,17 @@ class XRayCore:
             except (OSError, subprocess.TimeoutExpired):
                 pass
             _drain_log_thread(self)
-            if process.stdout is not None:
+            log_thread = getattr(self, "_log_thread", None)
+            if (log_thread is None or not log_thread.is_alive()) and process.stdout is not None:
                 try:
                     process.stdout.close()
-                except OSError:
+                except (OSError, ValueError, RuntimeError):
                     pass
             self.process = None
             raise
         self._started_at = time.monotonic()
         self.boot_id = uuid4().hex
+        self.process = process
 
         if prepared_routing is not None:
             cleanup_unused_assets(self.assets_path, prepared_routing)
@@ -697,6 +702,7 @@ class XRayCore:
                     except (OSError, ValueError):
                         pass
             self.process = None
+            self._log_process = None
             self._started_at = None
             self.boot_id = None
             return
@@ -714,6 +720,7 @@ class XRayCore:
             except (OSError, ValueError):
                 pass
         self.process = None
+        self._log_process = None
         self._started_at = None
         self.boot_id = None
         logger.warning("Xray core stopped")

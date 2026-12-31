@@ -7,6 +7,7 @@ than raising, so the endpoint never turns a metrics hiccup into an error.
 """
 import os
 import socket
+import threading
 import time
 
 from logger import logger
@@ -49,8 +50,6 @@ def _read_net_dev() -> dict:
     return interfaces
 
 
-import threading
-
 _net_sample_lock = threading.Lock()
 _last_net_sample: tuple[float, dict] | None = None
 _NET_CACHE_MIN_AGE = 0.05
@@ -59,8 +58,8 @@ _NET_CACHE_MAX_AGE = 60.0
 
 def _sample_network_rates(net_sample_interval: float) -> dict:
     global _last_net_sample
-    now = time.monotonic()
     current = _read_net_dev()
+    now = time.monotonic()
     with _net_sample_lock:
         prev = _last_net_sample
         if prev is not None:
@@ -82,7 +81,8 @@ def _sample_network_rates(net_sample_interval: float) -> dict:
         finished_at = time.monotonic()
         elapsed = max(finished_at - started_at, 1e-6)
         with _net_sample_lock:
-            _last_net_sample = (finished_at, second)
+            if _last_net_sample is None or finished_at > _last_net_sample[0]:
+                _last_net_sample = (finished_at, second)
 
     network = {}
     for name, (rx, tx) in second.items():
