@@ -1,3 +1,4 @@
+import threading
 import time
 from socket import socket
 from threading import Thread
@@ -18,34 +19,58 @@ from xray import XRayConfig, XRayCore, get_xray_version, wait_until_ready
 
 
 class XrayCoreLogsHandler(object):
-    def __init__(self, core: XRayCore, callback: callable, interval: float = 0.6):
+    _MAX_CACHE_BYTES = 256 * 1024
+
+    def __init__(self, core: XRayCore, callback: callable, interval: float = 0.6, on_exit=None):
         self.core = core
         self.callback = callback
         self.interval = interval
+        self._on_exit = on_exit
         self.active = True
-        self.thread = Thread(target=self.cast)
+        self.thread = Thread(target=self.cast, daemon=True)
         self.thread.start()
 
     def stop(self):
         self.active = False
-        self.thread.join()
+        if (
+            self.thread is not None
+            and self.thread is not threading.current_thread()
+            and self.thread.is_alive()
+        ):
+            self.thread.join(timeout=2.0)
 
     def cast(self):
-        with self.core.get_logs() as logs:
-            cache = ''
-            last_sent_ts = 0
-            while self.active:
-                if time.time() - last_sent_ts >= self.interval and cache:
-                    self.callback(cache)
-                    cache = ''
-                    last_sent_ts = time.time()
+        try:
+            with self.core.get_logs() as logs:
+                cache: list[str] = []
+                cache_bytes = 0
+                last_sent_ts = 0.0
+                while self.active:
+                    if cache and (time.time() - last_sent_ts >= self.interval or cache_bytes >= self._MAX_CACHE_BYTES):
+                        payload = "".join(cache)
+                        cache.clear()
+                        cache_bytes = 0
+                        try:
+                            self.callback(payload)
+                        except Exception:
+                            self.active = False
+                            break
+                        last_sent_ts = time.time()
 
-                if not logs:
-                    time.sleep(0.2)
-                    continue
+                    if not logs:
+                        time.sleep(0.2)
+                        continue
 
-                log = logs.popleft()
-                cache += f'{log}\n'
+                    log = logs.popleft()
+                    line = f'{log}\n'
+                    cache.append(line)
+                    cache_bytes += len(line)
+        finally:
+            if self._on_exit is not None:
+                try:
+                    self._on_exit(self)
+                except Exception:
+                    pass
 
 
 @rpyc.service
@@ -53,6 +78,22 @@ class XrayService(rpyc.Service):
     def __init__(self):
         self.core = None
         self.connection = None
+        self._log_handlers: set[XrayCoreLogsHandler] = set()
+        self._log_handlers_lock = threading.Lock()
+
+    def _stop_log_handlers(self):
+        with self._log_handlers_lock:
+            handlers = list(self._log_handlers)
+            self._log_handlers.clear()
+        for handler in handlers:
+            try:
+                handler.stop()
+            except Exception:
+                pass
+
+    def _discard_log_handler(self, handler: XrayCoreLogsHandler):
+        with self._log_handlers_lock:
+            self._log_handlers.discard(handler)
 
     def on_connect(self, conn):
         if self.connection:
@@ -66,6 +107,7 @@ class XrayService(rpyc.Service):
                 if hasattr(self.connection, "peer"):
                     logger.warning(
                         f'Previous connection from {self.connection.peer} has lost')
+                self._stop_log_handlers()
 
         peer, _ = socket.getpeername(conn._channel.stream.sock)
         self.connection = conn
@@ -75,6 +117,7 @@ class XrayService(rpyc.Service):
     def on_disconnect(self, conn):
         if conn is self.connection:
             logger.warning(f'Disconnected from {self.connection.peer}')
+            self._stop_log_handlers()
 
             # core_lock: a stop() here must not interleave with a
             # concurrently in-flight start()/stop()/restart() on the same
@@ -131,6 +174,7 @@ class XrayService(rpyc.Service):
 
     @rpyc.exposed
     def stop(self):
+        self._stop_log_handlers()
         with xray_hot_reload.core_lock:
             if self.core:
                 try:
@@ -316,7 +360,16 @@ class XrayService(rpyc.Service):
     @rpyc.exposed
     def fetch_logs(self, callback: callable) -> XrayCoreLogsHandler:
         if self.core:
-            logs = XrayCoreLogsHandler(self.core, callback)
-            logs.exposed_stop = logs.stop
+            logs = XrayCoreLogsHandler(self.core, callback, on_exit=self._discard_log_handler)
+            with self._log_handlers_lock:
+                self._log_handlers.add(logs)
+            orig_stop = logs.stop
+
+            def _tracked_stop():
+                self._discard_log_handler(logs)
+                orig_stop()
+
+            logs.stop = _tracked_stop
+            logs.exposed_stop = _tracked_stop
             logs.exposed_cast = logs.cast
             return logs

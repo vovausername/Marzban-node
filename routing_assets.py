@@ -69,14 +69,45 @@ def _ip_asset(values):
     return _bytes_field(1, _bytes_field(1, _CODE) + b"".join(entries))
 
 
+from collections import OrderedDict
+import stat
+import threading
+
+_VERIFIED_ASSETS_MAX = 256
+_verified_assets: OrderedDict[str, tuple[int, int, int, int]] = OrderedDict()
+_verified_assets_lock = threading.Lock()
+
+
+def _asset_stat_sig(st) -> tuple[int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _remember_verified_asset(cache_key: str, sig: tuple[int, int, int, int]) -> None:
+    with _verified_assets_lock:
+        _verified_assets[cache_key] = sig
+        _verified_assets.move_to_end(cache_key)
+        while len(_verified_assets) > _VERIFIED_ASSETS_MAX:
+            _verified_assets.popitem(last=False)
+
+
 def _publish_asset(directory, kind, content):
     filename = f"{_ASSET_PREFIX}{kind}-{hashlib.sha256(content).hexdigest()}{_ASSET_SUFFIX}"
     path = directory / filename
+    cache_key = str(path)
     reference = f"ext:{filename}:{_CODE.decode()}"
     try:
-        with path.open("rb") as existing:
-            if existing.read(len(content) + 1) == content:
-                return reference
+        st = path.stat()
+        if stat.S_ISREG(st.st_mode) and st.st_size == len(content):
+            sig = _asset_stat_sig(st)
+            with _verified_assets_lock:
+                cached_sig = _verified_assets.get(cache_key)
+                if cached_sig == sig:
+                    _verified_assets.move_to_end(cache_key)
+                    return reference
+            with path.open("rb") as existing:
+                if existing.read(len(content) + 1) == content:
+                    _remember_verified_asset(cache_key, sig)
+                    return reference
     except FileNotFoundError:
         pass
 
@@ -84,10 +115,16 @@ def _publish_asset(directory, kind, content):
         temp_path = Path(temporary.name)
         try:
             temporary.write(content)
+            temporary.flush()
+            os.fsync(temporary.fileno())
             temporary.close()
             os.replace(temp_path, path)
         finally:
             temp_path.unlink(missing_ok=True)
+    try:
+        _remember_verified_asset(cache_key, _asset_stat_sig(path.stat()))
+    except OSError:
+        pass
     return reference
 
 

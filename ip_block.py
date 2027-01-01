@@ -239,64 +239,80 @@ def _reap_expired_xray_blocks(core=None) -> int:
     import xray_hot_reload as hot
     assets_path = getattr(target_core, "assets_path", None)
     removed = 0
-    with hot.core_lock:
-        current_boot_id = getattr(target_core, "boot_id", None)
-        now_mono = time.monotonic()
-        ready_tags: list[str] = []
-        with _xray_blocks_lock:
-            for tag in expired_tags:
-                info = _xray_blocks.get(tag)
-                if info is None:
-                    continue
-                if current_boot_id is not None and info.get("boot_id") != current_boot_id:
-                    _xray_blocks.pop(tag, None)
-                    removed += 1
-                    continue
-                if info["expires_at"] > now_mono:
-                    continue
-                ready_tags.append(tag)
-
-        if not ready_tags:
-            return removed
-
-        if not getattr(target_core, "started", False):
+    # Remove expired tags in bounded xray api rmrules chunks, acquiring core_lock
+    # per chunk so lifecycle operations (start/restart/sync) can interleave.
+    _RMRULES_CHUNK_SIZE = 50
+    need_per_tag_fallback = False
+    fallback_tags: list[str] = []
+    for idx in range(0, len(expired_tags), _RMRULES_CHUNK_SIZE):
+        raw_chunk = expired_tags[idx:idx + _RMRULES_CHUNK_SIZE]
+        with hot.core_lock:
+            current_boot_id = getattr(target_core, "boot_id", None)
+            now_mono = time.monotonic()
+            chunk: list[str] = []
             with _xray_blocks_lock:
-                for tag in ready_tags:
-                    _xray_blocks.pop(tag, None)
-            return removed + len(ready_tags)
+                for tag in raw_chunk:
+                    info = _xray_blocks.get(tag)
+                    if info is None:
+                        continue
+                    if current_boot_id is not None and info.get("boot_id") != current_boot_id:
+                        _xray_blocks.pop(tag, None)
+                        removed += 1
+                        continue
+                    if info["expires_at"] > now_mono:
+                        continue
+                    chunk.append(tag)
 
-        # Remove all expired tags in a single xray api rmrules call when possible.
-        batch_ok = False
-        need_per_tag_fallback = False
-        try:
-            hot._run_xray_api(
-                ["rmrules", *ready_tags],
-                timeout=min(15, max(5, len(ready_tags) * 2)),
-                assets_path=assets_path,
-            )
-            batch_ok = True
-        except Exception as exc:
-            msg = str(exc).lower()
-            if "not running" in msg:
+            if not chunk:
+                continue
+
+            if not getattr(target_core, "started", False):
+                with _xray_blocks_lock:
+                    for tag in expired_tags[idx:]:
+                        if _xray_blocks.pop(tag, None) is not None:
+                            removed += 1
+                return removed
+
+            batch_ok = False
+            not_running = False
+            try:
+                hot._run_xray_api(
+                    ["rmrules", *chunk],
+                    timeout=min(15, max(5, len(chunk) * 2)),
+                    assets_path=assets_path,
+                )
                 batch_ok = True
-            elif "not found" in msg:
-                if len(ready_tags) == 1:
-                    batch_ok = True
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "not running" in msg:
+                    not_running = True
+                elif "not found" in msg:
+                    if len(chunk) == 1:
+                        batch_ok = True
+                    else:
+                        need_per_tag_fallback = True
+                        fallback_tags.extend(chunk)
                 else:
-                    need_per_tag_fallback = True
-            else:
-                # Transport/deadline error on an unresponsive Xray API: stop here
-                # and release core_lock immediately so restarts are never starved.
-                logger.debug("xray ip-block batch cleanup failed (will retry): %s", exc)
+                    # Transport/deadline error on an unresponsive Xray API: stop here
+                    # and release core_lock immediately so restarts are never starved.
+                    logger.debug("xray ip-block batch cleanup failed (will retry): %s", exc)
+                    break
 
-        if batch_ok:
-            with _xray_blocks_lock:
-                for tag in ready_tags:
-                    _xray_blocks.pop(tag, None)
-            removed += len(ready_tags)
+            if not_running:
+                with _xray_blocks_lock:
+                    for tag in expired_tags[idx:]:
+                        if _xray_blocks.pop(tag, None) is not None:
+                            removed += 1
+                break
+
+            if batch_ok:
+                with _xray_blocks_lock:
+                    for tag in chunk:
+                        _xray_blocks.pop(tag, None)
+                removed += len(chunk)
 
     if need_per_tag_fallback:
-        for tag in ready_tags:
+        for tag in fallback_tags:
             with hot.core_lock:
                 current_boot_id = getattr(target_core, "boot_id", None)
                 with _xray_blocks_lock:
@@ -421,11 +437,10 @@ def block_ips_xray(core, ips: list[str], minutes: float) -> dict:
     if not routing_sync.supported(version):
         raise IpBlockError("Xray IP blocking requires Xray >= 26.9.9")
 
-    expires_at = time.monotonic() + seconds
-
     with hot.core_lock:
         if not getattr(core, "started", False):
             raise IpBlockError("Xray is not running")
+        expires_at = time.monotonic() + seconds
         blackhole_tag = _find_blackhole_tag(core)
         boot_id = getattr(core, "boot_id", None)
 
@@ -535,6 +550,54 @@ def block_ip_with_mode(core, ip: str, minutes: float, mode: str = "ipset") -> di
     return {**res_ipset, "mode": "both"}
 
 
+def _block_ips_ipset_batch(parsed_ips: list, seconds: int) -> None:
+    """Add multiple IPs to ipset in a single `ipset restore -!` call."""
+    has_v4 = any(p.version == 4 for p in parsed_ips)
+    has_v6 = any(p.version == 6 for p in parsed_ips)
+    if has_v4:
+        _ensure_ready(False)
+    if has_v6:
+        _ensure_ready(True)
+
+    lines = [
+        f"add {_IPSET_V6 if p.version == 6 else _IPSET_V4} {p} timeout {seconds}"
+        for p in parsed_ips
+    ]
+    script = "\n".join(lines) + "\n"
+
+    def _run_restore():
+        try:
+            result = subprocess.run(
+                ["ipset", "-!", "restore"],
+                input=script,
+                capture_output=True,
+                text=True,
+                timeout=_CMD_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            raise IpBlockError(f"ipset -! restore timed out after {_CMD_TIMEOUT}s")
+        if result.returncode != 0:
+            raise IpBlockError(f"ipset -! restore failed: {result.stderr.strip()}")
+
+    try:
+        _run_restore()
+    except IpBlockError as exc:
+        msg = str(exc).lower()
+        if "does not exist" in msg or "doesn't exist" in msg:
+            with _init_lock:
+                if has_v4:
+                    _initialized["v4"] = False
+                if has_v6:
+                    _initialized["v6"] = False
+            if has_v4:
+                _ensure_ready(False)
+            if has_v6:
+                _ensure_ready(True)
+            _run_restore()
+        else:
+            raise
+
+
 def block_ips_with_mode(core, ips: list[str], minutes: float, mode: str = "ipset") -> dict:
     """Block a batch of IPs using ``ipset``, ``xray`` (router), or ``both``."""
     normalized_mode = (mode or "ipset").strip().lower()
@@ -545,23 +608,32 @@ def block_ips_with_mode(core, ips: list[str], minutes: float, mode: str = "ipset
 
     # Validate & deduplicate all IPs upfront before applying partial side effects.
     deduped: list[str] = []
+    parsed_list = []
     seen: set[str] = set()
+    seconds = 0
     for raw_ip in ips:
-        parsed, _ = _validate_ip_and_seconds(raw_ip, minutes)
+        parsed, seconds = _validate_ip_and_seconds(raw_ip, minutes)
         norm_ip = str(parsed)
         if norm_ip not in seen:
             seen.add(norm_ip)
             deduped.append(norm_ip)
+            parsed_list.append(parsed)
 
     if normalized_mode == "ipset":
-        for norm_ip in deduped:
-            block_ip(norm_ip, minutes)
+        if len(parsed_list) == 1:
+            block_ip(deduped[0], minutes)
+        else:
+            _block_ips_ipset_batch(parsed_list, seconds)
+            logger.warning(f"Blocked {len(deduped)} IPs via ipset for {seconds}s: {', '.join(deduped)}")
         return {"ips": deduped, "minutes": minutes, "mode": "ipset"}
     if normalized_mode == "xray":
         return block_ips_xray(core, deduped, minutes)
-    # both: apply ipset for each IP, then a single Xray router reload for all IPs
-    for norm_ip in deduped:
-        block_ip(norm_ip, minutes)
+    # both: apply ipset for all IPs, then a single Xray router reload for all IPs
+    if len(parsed_list) == 1:
+        block_ip(deduped[0], minutes)
+    else:
+        _block_ips_ipset_batch(parsed_list, seconds)
+        logger.warning(f"Blocked {len(deduped)} IPs via ipset for {seconds}s: {', '.join(deduped)}")
     block_ips_xray(core, deduped, minutes)
     return {"ips": deduped, "minutes": minutes, "mode": "both"}
 

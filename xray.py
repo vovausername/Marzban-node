@@ -108,7 +108,7 @@ def build_xray_env(assets_path: str, base_env: dict = None, gomemlimit: str = No
 def get_xray_version(executable_path: str):
     cmd = [executable_path, "version"]
     output = subprocess.check_output(
-        cmd, stderr=subprocess.STDOUT).decode('utf-8')
+        cmd, stderr=subprocess.STDOUT, timeout=10).decode('utf-8')
     m = re.match(r'^Xray (\d+\.\d+\.\d+)', output)
     if m:
         return m.groups()[0]
@@ -349,25 +349,31 @@ class XRayCore:
     def get_version(self):
         return get_xray_version(self.executable_path)
 
-    def __capture_process_logs(self):
-        process = self.process
+    def __capture_process_logs(self, process=None):
+        if process is None:
+            process = self.process
         stdout = process.stdout if process is not None else None
+        if stdout is None or not hasattr(stdout, "readline"):
+            return None
+        self._log_process = process
 
         def capture_and_debug_log():
             try:
-                while stdout is not None and self.process is process:
+                while stdout is not None and self._log_process is process:
                     try:
                         output = stdout.readline()
                     except (OSError, ValueError):
                         break
                     if output:
                         output = output.strip()
-                        self._logs_buffer.append(output)
-                        for buf in self._temp_log_buffers_snapshot:
+                        with self._log_buffers_lock:
+                            self._logs_buffer.append(output)
+                            buffers = self._temp_log_buffers_snapshot
+                        for buf in buffers:
                             buf.append(output)
                         logger.debug(output)
 
-                    elif not self.process or process.poll() is not None:
+                    elif self._log_process is not process or process.poll() is not None:
                         break
             finally:
                 if stdout is not None:
@@ -378,18 +384,20 @@ class XRayCore:
 
         def capture_only():
             try:
-                while stdout is not None and self.process is process:
+                while stdout is not None and self._log_process is process:
                     try:
                         output = stdout.readline()
                     except (OSError, ValueError):
                         break
                     if output:
                         output = output.strip()
-                        self._logs_buffer.append(output)
-                        for buf in self._temp_log_buffers_snapshot:
+                        with self._log_buffers_lock:
+                            self._logs_buffer.append(output)
+                            buffers = self._temp_log_buffers_snapshot
+                        for buf in buffers:
                             buf.append(output)
 
-                    elif not self.process or process.poll() is not None:
+                    elif self._log_process is not process or process.poll() is not None:
                         break
             finally:
                 if stdout is not None:
@@ -570,9 +578,9 @@ class XRayCore:
 
     @contextmanager
     def get_logs(self):
-        buf = deque(self._logs_buffer, maxlen=100)
-        buf_id = id(buf)
         with self._log_buffers_lock:
+            buf = deque(self._logs_buffer, maxlen=100)
+            buf_id = id(buf)
             self._temp_log_buffers[buf_id] = buf
             self._temp_log_buffers_snapshot = tuple(self._temp_log_buffers.values())
         try:
@@ -633,17 +641,22 @@ class XRayCore:
             stdout=subprocess.PIPE,
             universal_newlines=True
         )
+        # Start draining stdout before writing the config to stdin so Xray
+        # cannot deadlock on a full OS pipe buffer while parsing large configs.
+        # Keep self.process unset until stdin succeeds so lockless readers
+        # never observe core.started == True with missing boot_id/config.
+        self._log_thread = self.__capture_process_logs(process)
         try:
             process.stdin.write(payload)
             process.stdin.flush()
             process.stdin.close()
         except Exception:
-            for pipe in (process.stdin, process.stdout):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
+            self._log_process = None
+            if process.stdin is not None:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
             try:
                 if process.poll() is None:
                     process.kill()
@@ -653,16 +666,22 @@ class XRayCore:
                 process.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+            _drain_log_thread(self)
+            log_thread = getattr(self, "_log_thread", None)
+            if (log_thread is None or not log_thread.is_alive()) and process.stdout is not None:
+                try:
+                    process.stdout.close()
+                except (OSError, ValueError, RuntimeError):
+                    pass
             self.process = None
             raise
-        self.process = process
         self._started_at = time.monotonic()
         self.boot_id = uuid4().hex
+        self.process = process
 
         if prepared_routing is not None:
             cleanup_unused_assets(self.assets_path, prepared_routing)
 
-        self._log_thread = self.__capture_process_logs()
         self._start_watchdog(self.process)
 
         # execute on start functions
@@ -683,6 +702,7 @@ class XRayCore:
                     except (OSError, ValueError):
                         pass
             self.process = None
+            self._log_process = None
             self._started_at = None
             self.boot_id = None
             return
@@ -700,6 +720,7 @@ class XRayCore:
             except (OSError, ValueError):
                 pass
         self.process = None
+        self._log_process = None
         self._started_at = None
         self.boot_id = None
         logger.warning("Xray core stopped")
